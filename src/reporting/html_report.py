@@ -9,6 +9,22 @@ from typing import Any
 from ontology.context import clean_object_id, clean_object_name, extract_ai_dashboards_and_content
 from reporting.markdown import _markdown_to_clean_html
 
+def _normalize_ui_terms(text: Any) -> Any:
+    if not isinstance(text, str) or not text:
+        return text
+    s = text
+    s = re.sub(r"зоны\s+BEP", "оптимальной зоны", s, flags=re.IGNORECASE)
+    s = re.sub(r"зоне\s+BEP", "оптимальной зоне", s, flags=re.IGNORECASE)
+    s = re.sub(r"зону\s+BEP", "оптимальную зону", s, flags=re.IGNORECASE)
+    s = re.sub(r"Оптимум\s+BEP", "Оптимальная зона", s, flags=re.IGNORECASE)
+    s = re.sub(r"зоне\s+оптимального\s+КПД\s*\(BEP,?", "оптимальной зоне (", s, flags=re.IGNORECASE)
+    s = re.sub(r"зоне\s+оптимума\s+КПД\s*\(BEP,?", "оптимальной зоне (", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bBEP\b", "оптимальной зоны", s)
+    s = s.replace("точек (участков) с высокими потерями давления", "участков с высокими потерями напора")
+    s = s.replace("потерями давления", "потерями напора")
+    return s
+
+
 def render_standalone_html_report(
     facts: dict[str, Any],
     chart_payload: dict[str, Any],
@@ -29,7 +45,7 @@ def render_standalone_html_report(
     clean_md_text, parsed_dashboards = extract_ai_dashboards_and_content(ai_markdown)
     if selected_dashboards_spec and selected_dashboards_spec.get("section_order"):
         parsed_dashboards["section_order"] = selected_dashboards_spec["section_order"]
-    ai_html = _markdown_to_clean_html(clean_md_text)
+    ai_html = ""  # рендерится ниже после сборки entity_registry
 
     gen_ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     proc_s = facts.get("processing_time_sec", 0.0)
@@ -232,6 +248,37 @@ def render_standalone_html_report(
         ],
     }
 
+    entity_registry: dict[str, str] = {}
+    for k in (chart_payload.get("node_props") or {}).keys():
+        cid_k = clean_object_id(k)
+        if cid_k:
+            entity_registry[cid_k] = "node"
+    for r in dedup_nodes:
+        if r.get("clean_id"):
+            entity_registry[str(r["clean_id"])] = "node"
+    for k in (chart_payload.get("pipe_props") or {}).keys():
+        cid_k = clean_object_id(k)
+        if cid_k:
+            entity_registry[cid_k] = "pipe"
+    for p in dedup_pipes:
+        if p.get("clean_id"):
+            entity_registry[str(p["clean_id"])] = "pipe"
+    for v in valves_table:
+        if v.get("clean_id"):
+            entity_registry[str(v["clean_id"])] = "valve"
+    for p in all_pumps:
+        cid_p = clean_object_id(p.get("pump_id"))
+        if cid_p:
+            entity_registry[cid_p] = "pump"
+
+    for tab_rows in client_tables.values():
+        for row in tab_rows:
+            for fld in ("regime", "advice", "graph_fact", "ai_advice"):
+                if fld in row and isinstance(row[fld], str):
+                    row[fld] = _normalize_ui_terms(row[fld])
+
+    ai_html = _markdown_to_clean_html(_normalize_ui_terms(clean_md_text), entity_registry=entity_registry)
+
     warnings = []
     err_cnt = pa.get("data_error_below_minus_3m_count", 0)
     if err_cnt > 0 and pa.get("worst_data_error_nodes"):
@@ -282,7 +329,7 @@ def render_standalone_html_report(
             "kind": "pipe_bottlenecks",
             "level": "warn",
             "title": f"Гидравлические узкие места и завышенные удельные потери напора ({bneck_total_cnt} участков)",
-            "desc": f"Обнаружено {bneck_total_cnt} точек (участков) с высокими потерями давления (в таблице и на графике: {len(bneck_pts)}). Лимитирующий участок {wp_id} (D={worst_p.get('d')} мм) создает потери {worst_p.get('i', 0):.1f} м/км при скорости {worst_p.get('v', 0):.2f} м/с (нажмите для подсветки и сортировки).",
+            "desc": f"Обнаружено {bneck_total_cnt} участков с высокими потерями напора (в таблице и на графике: {len(bneck_pts)}). Лимитирующий участок {wp_id} (D={worst_p.get('d')} мм): удельные потери напора составляют {worst_p.get('i', 0):.1f} м/км при скорости {worst_p.get('v', 0):.2f} м/с (нажмите для подсветки и сортировки).",
             "target": "bottlenecksSection",
             "table_tab": "pipes",
             "filter_preset": "bottlenecks",
@@ -300,7 +347,7 @@ def render_standalone_html_report(
         warnings.append({
             "kind": "pump_qh",
             "level": "warn",
-            "title": "Отклонение рабочих точек насосов от зоны BEP и режим скважинных агрегатов",
+            "title": "Отклонение рабочих точек насосов от оптимальной зоны и режим скважинных агрегатов",
             "desc": f"В недогрузке: {len(under_p)} шт., в перегрузке: {len(over_p)} шт. (скважинных 1-го подъема: {bh_cnt} шт.). Нажмите для показа агрегата {focus_p} на кривой Q-H и фильтрации в таблице насосов.",
             "target": "qhSection",
             "table_tab": "pumps",
@@ -393,6 +440,104 @@ def render_standalone_html_report(
     kpi_total_pumps = pma.get("total_pumps", 0)
     kpi_bh_pumps = pma.get("borehole_total_count", 0)
 
+    # --- Паспорт модели и параметры расчёта ---
+    model_opts = facts.get("model_options") or {}
+    sim_steps = int(facts.get("simulation_steps", 1440) or 1440)
+    dur_sec = model_opts.get("duration_sec")
+    dt_sec = model_opts.get("hydraulic_timestep_sec") or model_opts.get("report_timestep_sec")
+    dur_h = round(float(dur_sec) / 3600.0, 1) if dur_sec else 24.0
+    step_m = round(float(dt_sec) / 60.0, 1) if dt_sec else round(1440.0 / max(sim_steps, 1), 1)
+    dur_h_str = f"{int(dur_h)}" if float(dur_h).is_integer() else f"{dur_h:.1f}"
+    step_m_str = f"{int(step_m)}" if float(step_m).is_integer() else f"{step_m:.1f}"
+    horizon_label = f"{dur_h_str} ч (шаг {step_m_str} мин)" if sim_steps > 1 else "1 шаг (стационарный)"
+    calc_mode_label = "Квазистационарный (EPS)" if sim_steps > 1 else "Стационарный"
+    headloss_label = model_opts.get("headloss_formula") or "Хейзен–Уильямс (H-W)"
+
+    kpi_reserve_pumps = max(0, kpi_total_pumps - kpi_active_pumps)
+    kpi_booster_pumps = max(0, kpi_total_pumps - kpi_bh_pumps)
+    imbalance_cnt = len(over_p) + len(under_p)
+
+    sys_parts = []
+    if len(sources_table) > 0:
+        sys_parts.append(f"Водоснабжение объекта «{html.escape(cname)}» осуществляется от <strong>{len(sources_table)}</strong> источников")
+    else:
+        sys_parts.append(f"Гидравлическая модель объекта «{html.escape(cname)}»")
+    if kpi_bh_pumps > 0:
+        sys_parts.append(f"подъём воды обеспечивают <strong>{kpi_bh_pumps}</strong> скважинных насосов 1-го подъёма")
+    if len(tanks_table) > 0:
+        sys_parts.append(f"суточную неравномерность сглаживают <strong>{len(tanks_table)}</strong> РЧВ")
+    if kpi_booster_pumps > 0:
+        sys_parts.append(f"подачу и напор в распределительной сети поддерживают <strong>{kpi_booster_pumps}</strong> сетевых/повысительных агрегатов")
+    system_desc_html = (
+        f"{', '.join(sys_parts)}. "
+        f"Транспортировка воды выполняется по <strong>{kpi_pipes_km:,.1f} км</strong> трубопроводов "
+        f"(<strong>{kpi_pipes_cnt:,}</strong> участков) к <strong>{kpi_active_nodes:,}</strong> абонентам."
+    )
+    equip_valves_suffix = f", <strong>{len(valves_table)}</strong> клапанов PRV/PSV" if len(valves_table) > 0 else ""
+
+    # --- Метрики для 4 интерактивных мини-дашбордов ---
+    kpi_pump_peak = wb.get("pumps_peak_actual_flow_m3_h", 0.0)
+    kpi_daily_cons = wb.get("total_daily_consumption_m3_day", 0.0)
+    kpi_k_hour = wb.get("peak_factor_k_hour", 1.0)
+
+    valid_p_mins = [
+        float(v["p_min"])
+        for v in (chart_payload.get("node_props") or {}).values()
+        if isinstance(v.get("p_min"), (int, float)) and float(v["p_min"]) >= -3.0
+    ]
+    p_min_clean_str = f"{min(valid_p_mins):.1f}" if valid_p_mins else p_min_str
+    served_pct = round(100.0 * max(0, kpi_active_nodes - def_cnt) / max(kpi_active_nodes, 1), 1) if kpi_active_nodes > 0 else 100.0
+
+    v_bins_map = ppa.get("velocity_bins") or {}
+    v_bins_total = sum(v for v in v_bins_map.values() if isinstance(v, (int, float))) or max(kpi_pipes_cnt, 1)
+    stag_pct = round(100.0 * kpi_v_stag / v_bins_total, 1)
+    opt_pipes_cnt = int(v_bins_map.get("Оптимум (0.50–1.50 м/с)", 0))
+    opt_pct = round(100.0 * opt_pipes_cnt / v_bins_total, 1)
+
+    kpi_details_payload = {
+        "balance": {
+            "peak_pump_m3_h": kpi_pump_peak,
+            "peak_demand_m3_h": kpi_peak,
+            "installed_cap_m3_h": kpi_inst_q,
+            "total_pumps_cnt": kpi_total_pumps,
+            "daily_cons_m3_day": kpi_daily_cons,
+            "first_lift_m3_day": wb.get("first_lift_daily_supply_m3_day", 0.0),
+            "booster_m3_day": wb.get("booster_daily_repumping_m3_day", 0.0),
+            "k_hour": kpi_k_hour,
+        },
+        "pressure": {
+            "deficit_cnt": def_cnt,
+            "served_pct": served_pct,
+            "excess_cnt": kpi_excess,
+            "vacuum_cnt": err_cnt,
+            "p_min_clean": p_min_clean_str,
+            "p_max": p_max_str,
+        },
+        "velocity": {
+            "bottlenecks_cnt": bneck_total_cnt,
+            "stag_cnt": kpi_v_stag,
+            "stag_pct": stag_pct,
+            "opt_cnt": opt_pipes_cnt,
+            "opt_pct": opt_pct,
+            "closed_cnt": kpi_closed_pipes,
+            "bins": [
+                {"label": k, "count": int(v), "pct": round(100.0 * int(v) / v_bins_total, 1)}
+                for k, v in v_bins_map.items()
+            ],
+        },
+        "pumps": {
+            "total": kpi_total_pumps,
+            "active": kpi_active_pumps,
+            "reserve": kpi_reserve_pumps,
+            "borehole_total": kpi_bh_pumps,
+            "borehole_active": pma.get("borehole_active_count", 0),
+            "booster_active": pma.get("booster_active_count", 0),
+            "overloaded_cnt": len(over_p),
+            "underloaded_cnt": len(under_p),
+            "optimal_cnt": max(0, kpi_active_pumps - imbalance_cnt),
+        },
+    }
+
     # Очищаем метки времени от любых (R360)
     raw_hours_labels = chart_payload.get("hours_labels") or [f"{h:02d}:00" for h in range(24)]
     clean_hours_labels = [re.sub(r"\s*\(R\d+\)", "", str(lbl)).strip() for lbl in raw_hours_labels]
@@ -425,6 +570,7 @@ def render_standalone_html_report(
         "tanks_table": tanks_table,
         "water_balance": wb,
         "data_export_warnings": facts.get("data_export_warnings", []),
+        "kpi_details": kpi_details_payload,
     }
     payload_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
 
@@ -456,11 +602,15 @@ def render_standalone_html_report(
   .warning-title {{ font-weight: 700; font-size: 14.5px; }}
   .warning-link {{ font-size: 12.5px; font-weight: 700; color: var(--brand); }}
   .warning-desc {{ font-size: 13px; color: #334155; margin-top: 4px; }}
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-top: 18px; }}
-  .kpi-card {{ background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 15px 18px; }}
-  .kpi-title {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }}
-  .kpi-val {{ font-size: 21px; font-weight: 800; color: var(--ink); margin-bottom: 4px; }}
-  .kpi-sub {{ font-size: 12px; color: var(--muted); }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 18px; }}
+  .kpi-card {{ background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; display: flex; flex-direction: column; justify-content: space-between; min-height: 168px; }}
+  .kpi-title {{ font-size: 14px; font-weight: 700; color: #1e293b; margin-bottom: 8px; line-height: 1.3; }}
+  .kpi-val {{ font-size: 22px; font-weight: 800; color: var(--ink); margin-bottom: 8px; line-height: 1.25; }}
+  .kpi-sub {{ font-size: 12.5px; color: var(--muted); }}
+  .kpi-facts {{ list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #334155; }}
+  .kpi-facts li {{ display: flex; justify-content: space-between; align-items: baseline; gap: 10px; line-height: 1.35; }}
+  .kpi-facts li span {{ color: var(--muted); }}
+  .kpi-facts li strong {{ color: var(--ink); font-weight: 700; text-align: right; }}
   .charts-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(600px, 1fr)); gap: 18px; margin-top: 22px; }}
   @media (max-width: 768px) {{ .charts-grid {{ grid-template-columns: 1fr; }} }}
   .panel {{ background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; display: flex; flex-direction: column; transition: box-shadow 0.25s ease; }}
@@ -532,8 +682,11 @@ def render_standalone_html_report(
   table.data-table th:hover {{ background: #e2e8f0; color: var(--brand); }}
   table.data-table td {{ padding: 7px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }}
   table.data-table tr:hover td {{ background: #f8fafc; }}
-  table.data-table tr.row-highlighted td {{ background: #fef2f2 !important; font-weight: 600; }}
-  table.data-table tr.row-focused td {{ background: #fef08a !important; font-weight: 700; outline: 2px solid #f59e0b; }}
+  table.data-table tr.row-highlighted td {{ background: #fff5f5 !important; }}
+  table.data-table tr.row-selected td {{ background: #e0f2fe !important; }}
+  table.data-table tr.row-selected td:first-child {{ box-shadow: inset 3px 0 0 #0284c7; }}
+  table.data-table tr.row-focused td {{ background: #fef9c3 !important; }}
+  table.data-table tr.row-focused td:first-child {{ box-shadow: inset 3px 0 0 #d97706; }}
   .object-link {{ background: transparent; border: none; border-bottom: 1px dashed var(--brand); color: var(--brand); font: inherit; font-weight: 700; cursor: pointer; padding: 0 2px; }}
   .object-link:hover {{ color: #0369a1; background: #e0f2fe; border-radius: 3px; }}
   .object-link-map {{ color: #059669; border-bottom-color: #059669; }}
@@ -553,6 +706,35 @@ def render_standalone_html_report(
   .num-crit {{ color: var(--crit); font-weight: 700; }}
   .num-warn {{ color: var(--warn); font-weight: 700; }}
   .num-ok {{ color: var(--ok); font-weight: 700; }}
+  .model-passport {{ margin-top: 18px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 22px; }}
+  .passport-lead {{ margin: 0 0 14px; font-size: 13.5px; color: #1e293b; line-height: 1.6; }}
+  .passport-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }}
+  .passport-box {{ background: #f8fafc; border: 1px solid var(--line); border-radius: 8px; padding: 12px 15px; font-size: 12.5px; }}
+  .passport-box-title {{ font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; letter-spacing: 0.03em; }}
+  .passport-kv {{ display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }}
+  .passport-kv span.pk {{ color: var(--muted); }}
+  .passport-kv span.pv {{ font-weight: 600; color: var(--ink); text-align: right; }}
+  .kpi-card.kpi-interactive {{ cursor: pointer; position: relative; transition: all 0.15s ease; }}
+  .kpi-card.kpi-interactive:hover {{ transform: translateY(-2px); border-color: var(--brand); box-shadow: 0 6px 16px rgba(2, 132, 199, 0.12); }}
+  .kpi-card.kpi-interactive.kpi-active {{ border-color: var(--brand); box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.25); background: #f0f9ff; }}
+  .kpi-hint {{ font-size: 11px; color: var(--brand); font-weight: 600; margin-top: 6px; }}
+  .kpi-mini-list {{ display: flex; flex-direction: column; gap: 3px; font-size: 13px; margin-top: 4px; }}
+  .kpi-mini-row {{ display: flex; justify-content: space-between; gap: 8px; }}
+  .kpi-mini-row strong {{ color: var(--ink); }}
+  .kpi-detail-drawer {{ display: none; margin-top: 12px; background: var(--card); border: 1px solid #7dd3fc; border-left: 4px solid var(--brand); border-radius: 10px; padding: 16px 20px; font-size: 13px; }}
+  .kpi-detail-header {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px dashed #cbd5e1; }}
+  .kpi-detail-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }}
+  .multiselect-bar {{ display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; font-size: 12.5px; color: #0c4a6e; }}
+  .multiselect-chips {{ display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }}
+  .ms-chip {{ display: inline-flex; align-items: center; gap: 4px; background: #fff; border: 1px solid #7dd3fc; color: #0369a1; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; font-weight: 600; }}
+  .ms-chip button {{ background: none; border: none; color: #64748b; cursor: pointer; padding: 0; font-size: 13px; line-height: 1; }}
+  .ms-chip button:hover {{ color: #dc2626; }}
+  .ai-table-wrap {{ overflow-x: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: 8px; }}
+  table.ai-table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+  table.ai-table th {{ background: #f1f5f9; padding: 8px 10px; border-bottom: 2px solid var(--line); font-weight: 700; color: #0f172a; }}
+  table.ai-table td {{ padding: 7px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }}
+  hr.ai-hr {{ border: none; border-top: 1px dashed #cbd5e1; margin: 16px 0; }}
+  .ai-math {{ font-family: "Cambria Math", "Segoe UI Symbol", Georgia, serif; font-size: 13.5px; color: #0f172a; }}
   #chartTooltip {{ position: absolute; display: none; pointer-events: none; background: rgba(15, 23, 42, 0.96); border: 1px solid #38bdf8; border-radius: 8px; color: #f8fafc; padding: 9px 12px; font-size: 12px; line-height: 1.45; z-index: 10000; white-space: nowrap; box-shadow: 0 4px 14px rgba(0,0,0,0.25); }}
 </style>
 </head>
@@ -563,50 +745,94 @@ def render_standalone_html_report(
     <div>
       <h1>Гидравлический паспорт и ИИ-диагностика сети «{html.escape(cname)}»</h1>
       <p class="hero-sub">
-        Расчетный горизонт: <strong>{facts.get('simulation_steps', 1440)} шагов</strong> •
+        Горизонт: <strong>{horizon_label}</strong> •
         Сформировано: <strong>{gen_ts}</strong> •
-        Время расчета: <strong>{total_s} сек</strong>
+        Время расчета: <strong>{total_s} сек</strong> •
+        Нормативы: <strong>СП 31.13330.2021</strong>
       </p>
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
-      <button class="btn-print" onclick="window.print()">Печать / PDF</button>
+      <button class="btn-print" onclick="window.print()">Сохранить PDF</button>
     </div>
   </header>
 
-  <section class="warnings-container">{warnings_html}</section>
-
-  <section class="kpi-grid">
-    <div class="kpi-card">
-      <div class="kpi-title">Баланс мощности и расхода сети</div>
-      <div class="kpi-val">{kpi_peak:,.1f} м³/ч</div>
-      <div class="kpi-sub">Уст. мощность насосов: <strong>{kpi_inst_q:,.1f} м³/ч</strong> • Узлов всего: <strong>{kpi_total_nodes:,}</strong> (абон.: {kpi_active_nodes:,})</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">Свободный напор P = H − Z</div>
-      <div class="kpi-val">{p_min_str} .. {p_max_str} м</div>
-      <div class="kpi-sub"><span class="{'num-crit' if def_cnt > 0 else 'num-ok'}">Дефицит: {def_cnt} абон.</span> • Избыток &gt;60 м: <strong>{kpi_excess}</strong></div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">Протяженность и задвижки</div>
-      <div class="kpi-val">{kpi_pipes_km:,.1f} км</div>
-      <div class="kpi-sub">Труб: <strong>{kpi_pipes_cnt:,}</strong> • Перекрыто задвижкой (Q=0): <strong>{kpi_closed_pipes}</strong></div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">Скоростной режим и потери</div>
-      <div class="kpi-val">{kpi_max_v_str} м/с</div>
-      <div class="kpi-sub">Узких мест (потери): <strong>{bneck_total_cnt}</strong> • Малопроточных (&lt;0.1 м/с): <strong>{kpi_v_stag:,}</strong></div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">Насосы и Скважины 1-го подъема</div>
-      <div class="kpi-val">{kpi_active_pumps} / {kpi_total_pumps} шт.</div>
-      <div class="kpi-sub">Скважинных (от источника): <strong>{kpi_bh_pumps} шт.</strong></div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">Клапаны, Источники и РЧВ</div>
-      <div class="kpi-val">{len(valves_table)} / {len(sources_table)} / {len(tanks_table)}</div>
-      <div class="kpi-sub">Клапанов PRV/PSV: <strong>{len(valves_table)}</strong> • Источников: <strong>{len(sources_table)}</strong> • РЧВ: <strong>{len(tanks_table)}</strong></div>
+  <section class="model-passport" id="modelPassport">
+    <p class="passport-lead">{system_desc_html}</p>
+    <div class="passport-grid">
+      <div class="passport-box">
+        <div class="passport-box-title">Параметры гидравлического расчёта</div>
+        <div class="passport-kv">
+          <span class="pk">Горизонт и шаг:</span><span class="pv">{horizon_label}</span>
+          <span class="pk">Тип расчёта:</span><span class="pv">{calc_mode_label}</span>
+          <span class="pk">Формула потерь:</span><span class="pv">{html.escape(str(headloss_label))}</span>
+          <span class="pk">Время расчёта:</span><span class="pv">{total_s} сек</span>
+          <span class="pk">Нормативная база:</span><span class="pv">СП 31.13330.2021</span>
+        </div>
+      </div>
+      <div class="passport-box">
+        <div class="passport-box-title">Масштаб и топология сети (паспорт)</div>
+        <div class="passport-kv">
+          <span class="pk">Протяжённость сети:</span><span class="pv">{kpi_pipes_km:,.1f} км ({kpi_pipes_cnt:,} уч.)</span>
+          <span class="pk">Узлы модели:</span><span class="pv">{kpi_total_nodes:,} (абонентов: {kpi_active_nodes:,})</span>
+          <span class="pk">Насосное оборудование:</span><span class="pv">{kpi_total_pumps} шт. ({kpi_active_pumps} в работе / {kpi_reserve_pumps} резерв)</span>
+          <span class="pk">Источники и ёмкости:</span><span class="pv">{len(sources_table)} источников, {len(tanks_table)} РЧВ{equip_valves_suffix}</span>
+          <span class="pk">Перекрыто задвижкой (Q=0):</span><span class="pv">{kpi_closed_pipes} уч.</span>
+        </div>
+      </div>
     </div>
   </section>
+
+  <section class="kpi-grid" id="kpiGrid">
+    <div class="kpi-card kpi-interactive" onclick="toggleKpiDetail('balance', this)">
+      <div>
+        <div class="kpi-title">Водопотребление сети</div>
+        <div class="kpi-val">{kpi_peak:,.1f} м³/ч <span style="font-size:12.5px;font-weight:600;color:var(--muted)">(в час пик)</span></div>
+        <ul class="kpi-facts">
+          <li><span>Расход за сутки:</span><strong>{kpi_daily_cons:,.0f} м³/сут</strong></li>
+          <li><span>Пик выше среднего (K<sub>час</sub>):</span><strong>в {kpi_k_hour}×</strong></li>
+        </ul>
+      </div>
+      <div class="kpi-hint">Нажмите для детализации подачи и баланса ▾</div>
+    </div>
+    <div class="kpi-card kpi-interactive" onclick="toggleKpiDetail('pressure', this)">
+      <div>
+        <div class="kpi-title">Свободный напор (давление P = H − Z)</div>
+        <div class="kpi-val {'num-crit' if def_cnt > 0 else 'num-ok'}">{f'Дефицит: {def_cnt} абон.' if def_cnt > 0 else 'В норме (100%)'}</div>
+        <ul class="kpi-facts">
+          <li><span>Обеспечено абонентов:</span><strong>{served_pct}%</strong></li>
+          <li><span>Давление в рабочих узлах:</span><strong>{p_min_clean_str} .. {p_max_str} м вод. ст.</strong></li>
+          <li><span>Избыток (&gt; 60 м):</span><strong>{kpi_excess} узл.</strong></li>
+        </ul>
+      </div>
+      <div class="kpi-hint">Нажмите для сводки по вакууму и избытку ▾</div>
+    </div>
+    <div class="kpi-card kpi-interactive" onclick="toggleKpiDetail('velocity', this)">
+      <div>
+        <div class="kpi-title">Скоростной режим трубопроводов</div>
+        <ul class="kpi-facts" style="margin-top:6px;">
+          <li><span>Перекрыты (Q = 0):</span><strong>{kpi_closed_pipes:,} уч.</strong></li>
+          <li><span>Низкие (&lt; 0.1 м/с):</span><strong>{kpi_v_stag:,} уч. ({stag_pct}%)</strong></li>
+          <li><span>Повышенные / потери:</span><strong class="num-warn">{bneck_total_cnt:,} уч.</strong></li>
+        </ul>
+      </div>
+      <div class="kpi-hint">Нажмите для разбивки по диапазонам ▾</div>
+    </div>
+    <div class="kpi-card kpi-interactive" onclick="toggleKpiDetail('pumps', this)">
+      <div>
+        <div class="kpi-title">Насосы и скважины 1-го подъёма</div>
+        <div class="kpi-val">Вне оптимума: {imbalance_cnt} / {kpi_active_pumps}</div>
+        <ul class="kpi-facts">
+          <li><span>Перегрузка (&gt; 115%):</span><strong>{len(over_p)} шт.</strong></li>
+          <li><span>Недогрузка (&lt; 75%):</span><strong>{len(under_p)} шт.</strong></li>
+          <li><span>Холодный резерв:</span><strong>{kpi_reserve_pumps} шт.</strong></li>
+        </ul>
+      </div>
+      <div class="kpi-hint">Нажмите для перехода к фильтрам и кривым ▾</div>
+    </div>
+  </section>
+  <div id="kpiDetailDrawer" class="kpi-detail-drawer"></div>
+
+  <section class="warnings-container">{warnings_html}</section>
 
   <section class="ai-report-card" id="aiReportCard">
     <div class="ai-content">{ai_html}</div>
@@ -618,6 +844,7 @@ def render_standalone_html_report(
         <h3 class="panel-title">Характеристика насосов (Кривая Q-H • Скважинные vs Сетевые)</h3>
         <div class="panel-controls">
           <select id="qhSelect" class="curve-select" onchange="onQHSelectChange(this.value)"></select>
+          <button id="qhShowSelected" class="btn-subtle" style="display:none;" onclick="toggleQHSelectedOnly()" title="Показать на графике только отмеченные насосы">Только выбранные (<span id="qhSelectedCount">0</span>)</button>
           <button id="qhShowAll" class="btn-subtle" onclick="toggleQHShowAll()">Показать все</button>
           <button class="btn-subtle" onclick="jumpFromCurrentPumpToTable()" title="Показать выбранный насос в таблице">В таблицу ↓</button>
         </div>
@@ -731,6 +958,8 @@ def render_standalone_html_report(
       <button type="button" id="mapReset" class="btn-subtle">Вся сеть</button>
       <input type="text" id="mapSearch" placeholder="Поиск по ID (например, 3459771)" onkeydown="if(event.key==='Enter')document.getElementById('mapFind').click()">
       <button type="button" id="mapFind" class="btn-subtle">Найти на карте</button>
+      <button type="button" id="mapMultiModeBtn" class="btn-subtle" onclick="toggleMapMultiMode()" title="Включить выделение нескольких объектов кликом (или Ctrl+клик)">☐ Мультивыбор</button>
+      <button type="button" id="mapFitSelectedBtn" class="btn-subtle" style="display:none;background:#e0f2fe;border-color:#7dd3fc;color:#0369a1;" onclick="focusMultipleObjectsOnMap(false)">Обзор по выбранным (<span id="mapSelectedCount">0</span>)</button>
       <span id="mapInfo" style="font-size:12px;color:var(--muted);margin-left:auto"></span>
     </div>
     <div class="map-canvas-wrap">
@@ -767,6 +996,17 @@ def render_standalone_html_report(
         <button type="button" class="btn-subtle" style="padding:2px 8px;font-size:11.5px" onclick="resetTableFilters()">Показать все строки</button>
       </div>
       <div id="tableAIAnalysisBox" class="analysis-box" style="margin-bottom:10px;"></div>
+      <div id="multiSelectBar" class="multiselect-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong>Выбрано объектов: <span id="multiSelectCount">0</span></strong>
+          <div id="multiSelectChips" class="multiselect-chips"></div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="filter-action-link" onclick="focusMultipleObjectsOnMap(true)">Показать все на карте (подобрать обзор) ↗</button>
+          <button type="button" class="btn-subtle" onclick="highlightSelectedOnCharts()">Подсветить на графиках 📈</button>
+          <button type="button" class="btn-subtle" onclick="clearMultiSelection()">Снять выбор ×</button>
+        </div>
+      </div>
       <div class="table-wrap" id="mainTableScrollWrap">
         <table id="mainDataTable" class="data-table">
           <thead id="mainTableHead"></thead>
@@ -789,6 +1029,329 @@ let selectedMapObjectId = null;
 let highlightIdsSet = new Set();
 let pressureChartMode = (DATA.deficit_nodes_points && DATA.deficit_nodes_points.length > 0) ? 'points' : 'corridor';
 let hoveredPieSliceIdx = -1;
+let activeKpiKey = null;
+const multiSelectedIds = new Map();
+let mapMultiSelectMode = false;
+
+function closeKpiDetail() {{
+  const drawer = document.getElementById('kpiDetailDrawer');
+  if (drawer) drawer.style.display = 'none';
+  document.querySelectorAll('#kpiGrid .kpi-card').forEach(c => c.classList.remove('kpi-active'));
+  activeKpiKey = null;
+}}
+
+function toggleKpiDetail(key, cardEl) {{
+  const drawer = document.getElementById('kpiDetailDrawer');
+  if (!drawer) return;
+  if (activeKpiKey === key && drawer.style.display === 'block') {{
+    closeKpiDetail();
+    return;
+  }}
+  document.querySelectorAll('#kpiGrid .kpi-card').forEach(c => c.classList.remove('kpi-active'));
+  if (cardEl) cardEl.classList.add('kpi-active');
+  activeKpiKey = key;
+  drawer.innerHTML = renderKpiDetailHTML(key);
+  drawer.style.display = 'block';
+}}
+
+function renderKpiDetailHTML(key) {{
+  const kd = (DATA.kpi_details || {{}})[key] || {{}};
+  const closeBtn = `<button type="button" class="btn-subtle" style="padding:2px 8px" onclick="closeKpiDetail()">Скрыть ×</button>`;
+
+  if (key === 'balance') {{
+    const firstLift = Number(kd.first_lift_m3_day || 0);
+    const dailyCons = Number(kd.daily_cons_m3_day || 0);
+    const diffDay = firstLift > 0 ? Math.round(firstLift - dailyCons) : null;
+    const diffText = diffDay !== null
+      ? `${{diffDay >= 0 ? '+' : ''}}${{diffDay.toLocaleString('ru-RU')}} м³/сут (аккумуляция/сработка РЧВ и самотёчные источники)`
+      : '— (нет активных насосов 1-го подъёма)';
+    return `
+      <div class="kpi-detail-header">
+        <strong>Детализация водопотребления и подачи насосных станций</strong>${{closeBtn}}
+      </div>
+      <div class="kpi-detail-grid">
+        <div>
+          • <b>Пиковое потребление абонентов:</b> ${{Number(kd.peak_demand_m3_h || 0).toLocaleString('ru-RU')}} м³/ч<br>
+          • <b>Суточное потребление абонентов:</b> ${{dailyCons.toLocaleString('ru-RU')}} м³/сут (среднечасовое: ${{Math.round(dailyCons / 24).toLocaleString('ru-RU')}} м³/ч)<br>
+          • <b>Коэффициент часовой неравномерности (K<sub>час</sub>):</b> <b>${{kd.k_hour ?? 1}}</b> — во сколько раз пиковый час выше среднего<br>
+          • <b>Суммарная пиковая подача всех НС (все ступени):</b> ${{Number(kd.peak_pump_m3_h || 0).toLocaleString('ru-RU')}} м³/ч
+          <div style="font-size:11.5px;color:#64748b;margin-top:2px;">* Выше потребления из-за многоступенчатой перекачки: одна и та же вода проходит 1-й подъём (скважины) и сетевые НС.</div>
+        </div>
+        <div>
+          • <b>Подача 1-го подъёма (скважины):</b> ${{firstLift.toLocaleString('ru-RU')}} м³/сут<br>
+          • <b>Перекачка сетевыми НС (2/3-й подъём):</b> ${{Number(kd.booster_m3_day || 0).toLocaleString('ru-RU')}} м³/сут<br>
+          • <b>Суммарная паспортная подача парка (все ${{kd.total_pumps_cnt ?? 0}} НС с резервом):</b> ${{Number(kd.installed_cap_m3_h || 0).toLocaleString('ru-RU')}} м³/ч<br>
+          • <b>Разница 1-го подъёма и потребления:</b> ${{diffText}}
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <button type="button" class="filter-action-link" onclick="document.getElementById('diurnalSection').scrollIntoView({{behavior:'smooth',block:'center'}})">Перейти к графику суточного баланса ↓</button>
+      </div>`;
+  }}
+
+  if (key === 'pressure') {{
+    return `
+      <div class="kpi-detail-header">
+        <strong>Сводка по свободному напору (давлению P = H − Z в м вод. ст.)</strong>${{closeBtn}}
+      </div>
+      <div class="kpi-detail-grid">
+        <div>
+          • <b>Обеспеченность абонентов:</b> ${{kd.served_pct ?? 100}}%<br>
+          • <b>Дефицит напора (P<sub>своб</sub> &lt; P<sub>треб</sub>):</b> <b>${{kd.deficit_cnt ?? 0}} абон.</b>
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('nodes','deficit')">В таблицу ↓</button><br>
+          • <b>Избыточный напор (&gt; 60 м по СП 31.13330.2021):</b> <b>${{kd.excess_cnt ?? 0}} узлов</b>
+          ${{kd.excess_cnt > 0 ? `<button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('nodes','excess')">В таблицу ↓</button>` : ''}}
+        </div>
+        <div>
+          • <b>Рабочий диапазон давления по сети (без артефактов &lt; −3 м):</b> от <b>${{kd.p_min_clean}}</b> до <b>${{kd.p_max}} м вод. ст.</b><br>
+          • <b>Критический вакуум / ошибки данных (&lt; −3 м):</b> <b>${{kd.vacuum_cnt ?? 0}} узлов</b>
+          ${{kd.vacuum_cnt > 0 ? `<button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('nodes','data_error')">В таблицу ↓</button>` : ''}}
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <button type="button" class="filter-action-link" onclick="document.getElementById('pressureSection').scrollIntoView({{behavior:'smooth',block:'center'}})">Показать на графике напоров ↓</button>
+      </div>`;
+  }}
+
+  if (key === 'velocity') {{
+    const binsHtml = (kd.bins || []).map(b => `• ${{b.label}}: <b>${{b.count.toLocaleString('ru-RU')}} уч.</b> (${{b.pct}}%)`).join('<br>');
+    return `
+      <div class="kpi-detail-header">
+        <strong>Распределение участков сети по скоростному режиму</strong>${{closeBtn}}
+      </div>
+      <div class="kpi-detail-grid">
+        <div>${{binsHtml}}</div>
+        <div>
+          • <b>Перекрыты задвижками (Q = 0):</b> ${{Number(kd.closed_cnt || 0).toLocaleString('ru-RU')}} уч.
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pipes','closed')">В таблицу ↓</button><br>
+          • <b>Низкие скорости (&lt; 0.1 м/с, риск застоя):</b> ${{Number(kd.stag_cnt || 0).toLocaleString('ru-RU')}} уч. (${{kd.stag_pct}}%)
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pipes','stagnant')">В таблицу ↓</button><br>
+          • <b>Завышенные скорости / потери напора:</b> ${{Number(kd.bottlenecks_cnt || 0).toLocaleString('ru-RU')}} уч.
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pipes','bottlenecks')">В таблицу ↓</button>
+        </div>
+      </div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="filter-action-link" onclick="document.getElementById('stagnationSection').scrollIntoView({{behavior:'smooth',block:'center'}})">К диаграмме скоростей ↓</button>
+        <button type="button" class="filter-action-link" onclick="document.getElementById('bottlenecksSection').scrollIntoView({{behavior:'smooth',block:'center'}})">К графику потерь напора ↓</button>
+      </div>`;
+  }}
+
+  if (key === 'pumps') {{
+    return `
+      <div class="kpi-detail-header">
+        <strong>Сводка по насосным агрегатам и скважинам 1-го подъёма</strong>${{closeBtn}}
+      </div>
+      <div class="kpi-detail-grid">
+        <div>
+          • <b>Всего в модели:</b> ${{kd.total ?? 0}} шт. (в работе: <b>${{kd.active ?? 0}}</b>, резерв: <b>${{kd.reserve ?? 0}}</b>)
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','off')">Резерв ↓</button><br>
+          • <b>Скважинные 1-го подъёма:</b> ${{kd.borehole_active ?? 0}} активных из ${{kd.borehole_total ?? 0}} шт.
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','borehole')">В таблицу ↓</button><br>
+          • <b>В оптимальной зоне (75–115% Q<sub>ном</sub>):</b> <b>${{kd.optimal_cnt ?? 0}} шт.</b>
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','bep')">В таблицу ↓</button>
+        </div>
+        <div>
+          • <b>В перегрузке (&gt; 115% Q<sub>ном</sub>):</b> <b>${{kd.overloaded_cnt ?? 0}} шт.</b>
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','overload')">В таблицу ↓</button><br>
+          • <b>В недогрузке (&lt; 75% Q<sub>ном</sub>):</b> <b>${{kd.underloaded_cnt ?? 0}} шт.</b>
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','underload')">В таблицу ↓</button><br>
+          • <b>Все вне оптимальной зоны:</b> <b>${{(kd.overloaded_cnt || 0) + (kd.underloaded_cnt || 0)}} шт.</b>
+          <button type="button" class="filter-action-link" onclick="applyQuickFilterFromAI('pumps','imbalance')">В таблицу ↓</button>
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <button type="button" class="filter-action-link" onclick="document.getElementById('qhSection').scrollIntoView({{behavior:'smooth',block:'center'}})">Показать характеристики на графике Q-H ↓</button>
+      </div>`;
+  }}
+  return '';
+}}
+
+function toggleMapMultiMode() {{
+  mapMultiSelectMode = !mapMultiSelectMode;
+  const btn = document.getElementById('mapMultiModeBtn');
+  if (btn) {{
+    btn.classList.toggle('active', mapMultiSelectMode);
+    btn.textContent = mapMultiSelectMode ? '☑ Мультивыбор (вкл)' : '☐ Мультивыбор';
+  }}
+}}
+
+function resolveObjectGeoPts(rawId) {{
+  if (!rawId) return null;
+  const cid = clean_object_id(rawId);
+  const nodes = networkGeo.nodes || {{}};
+  const pt = nodes[rawId] || nodes['Ju' + cid] || nodes['c' + cid] || nodes['e' + cid] || nodes['k' + cid] || nodes[cid];
+  const link = (networkGeo.links || []).find(([lid]) => clean_object_id(lid) === cid);
+  if (link && link[1] && link[1].length) return link[1];
+  if (pt && Number.isFinite(pt[0]) && Number.isFinite(pt[1])) return [pt];
+
+  const pumpRow = (DATA.tables.pumps || []).find(p => String(p.clean_id) === cid);
+  const pipeRow = (DATA.tables.pipes || []).find(p => String(p.clean_id) === cid);
+  const valveRow = (DATA.tables.valves || []).find(v => String(v.clean_id) === cid);
+  const sn = pumpRow?.start_node || pipeRow?.start_node || valveRow?.start_node;
+  const en = pumpRow?.end_node || pipeRow?.end_node || valveRow?.end_node;
+  const p1 = sn ? (nodes[sn] || nodes['Ju' + sn] || nodes['c' + sn] || nodes['e' + sn]) : null;
+  const p2 = en ? (nodes[en] || nodes['Ju' + en] || nodes['c' + en] || nodes['e' + en]) : null;
+  if (p1 && p2) return [p1, p2];
+  if (p1 || p2) return [p1 || p2];
+  return null;
+}}
+
+function getSelectedPumpCurves() {{
+  return (DATA.qh_curves || []).filter(c => multiSelectedIds.has(String(c.clean_id)));
+}}
+
+function updateQHModeButtons() {{
+  const selPumpsCnt = getSelectedPumpCurves().length;
+  if (selPumpsCnt === 0) qhSelectedOnlyMode = false;
+  const btnSel = document.getElementById('qhShowSelected');
+  const cntSel = document.getElementById('qhSelectedCount');
+  const btnAll = document.getElementById('qhShowAll');
+  if (cntSel) cntSel.textContent = String(selPumpsCnt);
+  if (btnSel) {{
+    btnSel.style.display = selPumpsCnt > 0 ? 'inline-block' : 'none';
+    btnSel.classList.toggle('active', qhSelectedOnlyMode && selPumpsCnt > 0);
+  }}
+  if (btnAll) {{
+    btnAll.classList.toggle('active', qhShowAllMode && !qhSelectedOnlyMode);
+  }}
+}}
+
+function updateMultiSelectUI() {{
+  const cnt = multiSelectedIds.size;
+  const bar = document.getElementById('multiSelectBar');
+  const cntEl = document.getElementById('multiSelectCount');
+  const chipsEl = document.getElementById('multiSelectChips');
+  const mapBtn = document.getElementById('mapFitSelectedBtn');
+  const mapCnt = document.getElementById('mapSelectedCount');
+
+  if (cntEl) cntEl.textContent = String(cnt);
+  if (mapCnt) mapCnt.textContent = String(cnt);
+  if (bar) bar.style.display = cnt > 0 ? 'flex' : 'none';
+  if (mapBtn) mapBtn.style.display = cnt > 0 ? 'inline-block' : 'none';
+  updateQHModeButtons();
+
+  if (chipsEl) {{
+    const ids = Array.from(multiSelectedIds.keys());
+    const shown = ids.slice(0, 10).map(id =>
+      `<span class="ms-chip">#${{id}}<button type="button" onclick="toggleMultiSelect('auto','${{id}}',false)" title="Убрать">×</button></span>`
+    ).join('');
+    const extra = ids.length > 10 ? `<span style="font-size:11.5px;color:#475569;">+${{ids.length - 10}} ещё</span>` : '';
+    chipsEl.innerHTML = shown + extra;
+  }}
+}}
+
+function syncAllViewsForMultiSelect() {{
+  updateMultiSelectUI();
+  renderTable();
+  if (multiSelectedIds.size > 0) ensurePulseAnimation();
+  redrawMap();
+  drawQHCurve(currentQHIndex);
+  drawPressureBand();
+  drawBottlenecksChart();
+}}
+
+function toggleMultiSelect(tab, rawId, forceState = null) {{
+  const cid = clean_object_id(rawId);
+  if (!cid) return;
+  const shouldAdd = (forceState === null) ? !multiSelectedIds.has(cid) : Boolean(forceState);
+  if (shouldAdd) {{
+    multiSelectedIds.set(cid, {{ cleanId: cid, tab }});
+  }} else {{
+    multiSelectedIds.delete(cid);
+  }}
+  syncAllViewsForMultiSelect();
+}}
+
+function toggleSelectAllVisible(checked) {{
+  const rows = getFilteredAndSortedRows().slice(0, 200);
+  rows.forEach(r => {{
+    const cid = String(r.clean_id || '');
+    if (!cid) return;
+    if (checked) multiSelectedIds.set(cid, {{ cleanId: cid, tab: currentTable }});
+    else multiSelectedIds.delete(cid);
+  }});
+  syncAllViewsForMultiSelect();
+}}
+
+function clearMultiSelection() {{
+  multiSelectedIds.clear();
+  highlightedObjectId = null;
+  highlightRowId = null;
+  highlightIdsSet.clear();
+  qhSelectedOnlyMode = false;
+  qhShowAllMode = false;
+  networkView.selectedPts = null;
+  const selAllChk = document.querySelector('#mainTableHead input[type="checkbox"]');
+  if (selAllChk) selAllChk.checked = false;
+  syncAllViewsForMultiSelect();
+}}
+
+function focusMultipleObjectsOnMap(scrollToMap = true) {{
+  if (multiSelectedIds.size === 0) return;
+  const allPts = [];
+  for (const cid of multiSelectedIds.keys()) {{
+    const pts = resolveObjectGeoPts(cid);
+    if (pts) pts.forEach(p => {{ if (Number.isFinite(p[0]) && Number.isFinite(p[1])) allPts.push(p); }});
+  }}
+  if (!allPts.length) return;
+
+  const {{ w, h }} = mapSize();
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  allPts.forEach(([x, y]) => {{
+    if (x < xmin) xmin = x;
+    if (x > xmax) xmax = x;
+    if (y < ymin) ymin = y;
+    if (y > ymax) ymax = y;
+  }});
+
+  if (xmax - xmin < 1e-3 && ymax - ymin < 1e-3) {{
+    networkView.scale = Math.min(networkView.baseScale * 40, Math.max(networkView.baseScale * 10, networkView.scale));
+  }} else {{
+    const padX = w * 0.16, padY = h * 0.16;
+    const fitScale = Math.min((w - padX * 2) / (xmax - xmin), (h - padY * 2) / (ymax - ymin));
+    networkView.scale = Math.max(networkView.baseScale * 0.5, Math.min(networkView.baseScale * 80, fitScale));
+  }}
+  networkView.tx = w / 2 - ((xmin + xmax) / 2) * networkView.scale;
+  networkView.ty = h / 2 + ((ymin + ymax) / 2) * networkView.scale;
+
+  ensurePulseAnimation();
+  redrawMap();
+  if (scrollToMap) {{
+    document.getElementById('mapSection').scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+  }}
+}}
+
+function highlightSelectedOnCharts() {{
+  const ids = Array.from(multiSelectedIds.keys());
+  const hasNode = ids.some(id => (DATA.deficit_nodes_points || []).some(p => String(p.clean_id) === id));
+  const hasPipe = ids.some(id => (DATA.bottleneck_pipes_points || []).some(p => String(p.clean_id) === id));
+  const selPumpCurves = getSelectedPumpCurves();
+  const hasPump = selPumpCurves.length > 0;
+  if (selPumpCurves.length > 1) {{
+    qhSelectedOnlyMode = true;
+    qhShowAllMode = false;
+  }} else if (selPumpCurves.length === 1) {{
+    qhSelectedOnlyMode = false;
+    qhShowAllMode = false;
+    const pIdx = (DATA.qh_curves || []).findIndex(c => String(c.clean_id) === String(selPumpCurves[0].clean_id));
+    if (pIdx >= 0) {{
+      currentQHIndex = pIdx;
+      const sel = document.getElementById('qhSelect');
+      if (sel) sel.value = pIdx;
+    }}
+  }}
+  updateQHModeButtons();
+  drawQHCurve(currentQHIndex);
+  drawPressureBand();
+  drawBottlenecksChart();
+  let targetId = 'dynamicChartsGrid';
+  if (currentTable === 'pumps' && hasPump) targetId = 'qhSection';
+  else if (currentTable === 'pipes' && hasPipe) targetId = 'bottlenecksSection';
+  else if (currentTable === 'nodes' && hasNode) targetId = 'pressureSection';
+  else targetId = hasPump ? 'qhSection' : (hasNode ? 'pressureSection' : (hasPipe ? 'bottlenecksSection' : 'dynamicChartsGrid'));
+  const el = document.getElementById(targetId);
+  if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+}}
 
 (function applyAISectionOrder() {{
   const grid = document.getElementById('dynamicChartsGrid');
@@ -976,7 +1539,8 @@ function clearAnalysisBox(boxId) {{
   }}
 }}
 
-let qhShowAllMode = false, currentQHIndex = 0;
+let qhShowAllMode = false, qhSelectedOnlyMode = false, currentQHIndex = 0;
+const QH_MULTI_COLORS = ['#0284c7', '#059669', '#7c3aed', '#d97706', '#dc2626', '#0891b2', '#db2777', '#4f46e5'];
 function drawQHCurve(idx, hoverPt = null) {{
   const canvas = document.getElementById('qhCanvas');
   const curves = DATA.qh_curves || [];
@@ -984,7 +1548,10 @@ function drawQHCurve(idx, hoverPt = null) {{
   const {{ ctx, w, h }} = setupHiDPICanvas(canvas);
   const pad = {{ l: 58, r: 24, t: 28, b: 42 }};
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
-  const curvesToPlot = qhShowAllMode ? curves : [curves[idx] || curves[0]];
+  const selPumpCurves = getSelectedPumpCurves();
+  if (qhSelectedOnlyMode && selPumpCurves.length === 0) qhSelectedOnlyMode = false;
+  const isMultiPlot = qhSelectedOnlyMode || qhShowAllMode;
+  const curvesToPlot = qhSelectedOnlyMode ? selPumpCurves : (qhShowAllMode ? curves : [curves[idx] || curves[0]]);
 
   let maxQ = 0, maxH = 0;
   curvesToPlot.forEach(c => {{
@@ -1011,17 +1578,21 @@ function drawQHCurve(idx, hoverPt = null) {{
   ctx.fillText('Развиваемый напор H, м', 0, 0); ctx.restore();
 
   const opPoints = [];
+  const usedLabelYs = [];
   curvesToPlot.forEach((item, cIdx) => {{
     const pts = item.curve_points || [];
-    if (!qhShowAllMode && item.q_nominal_m3_h > 0) {{
+    const curveColor = qhSelectedOnlyMode
+      ? QH_MULTI_COLORS[cIdx % QH_MULTI_COLORS.length]
+      : (item.is_borehole ? '#059669' : '#0284c7');
+    if (!isMultiPlot && item.q_nominal_m3_h > 0) {{
       const x1 = xOf(item.q_nominal_m3_h * 0.75), x2 = xOf(Math.min(maxQ, item.q_nominal_m3_h * 1.15));
       ctx.fillStyle = 'rgba(16, 185, 129, 0.13)';
       ctx.fillRect(x1, pad.t, Math.max(0, x2 - x1), ph);
       ctx.fillStyle = '#059669'; ctx.font = 'bold 10.5px sans-serif';
-      ctx.fillText('Оптимум BEP (75–115%)', (x1 + x2) / 2, pad.t + 14);
+      ctx.fillText('Оптимальная зона (75–115%)', (x1 + x2) / 2, pad.t + 14);
     }}
-    ctx.strokeStyle = item.is_borehole ? '#059669' : '#0284c7';
-    ctx.lineWidth = qhShowAllMode ? 1.6 : 2.8;
+    ctx.strokeStyle = curveColor;
+    ctx.lineWidth = qhShowAllMode ? 1.5 : 2.6;
     ctx.beginPath();
     pts.forEach((p, i) => {{ if (i === 0) ctx.moveTo(xOf(p[0]), yOf(p[1])); else ctx.lineTo(xOf(p[0]), yOf(p[1])); }});
     ctx.stroke();
@@ -1029,16 +1600,26 @@ function drawQHCurve(idx, hoverPt = null) {{
     if (item.active && item.operating_q_mean !== null && item.operating_h_est !== null) {{
       const ox = xOf(item.operating_q_mean), oy = yOf(item.operating_h_est);
       opPoints.push({{ px: ox, py: oy, item }});
-      ctx.fillStyle = '#ef4444'; ctx.beginPath(); ctx.arc(ox, oy, 6.5, 0, Math.PI * 2); ctx.fill();
+      const isMultiSel = multiSelectedIds.has(String(item.clean_id));
+      ctx.fillStyle = qhSelectedOnlyMode ? curveColor : (isMultiSel ? '#0284c7' : '#ef4444');
+      ctx.beginPath(); ctx.arc(ox, oy, (isMultiSel || qhSelectedOnlyMode) ? 7.5 : 6.5, 0, Math.PI * 2); ctx.fill();
       ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
-      if (!qhShowAllMode) {{
-        const tag = item.is_borehole ? 'Скважинный' : 'Сетевой';
-        ctx.fillStyle = '#0f172a'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
-        ctx.fillText(`${{tag}} #${{item.clean_id}}: Q=${{item.operating_q_mean}} м³/ч, H=${{item.operating_h_est}} м`, Math.min(ox + 10, w - 270), Math.max(pad.t + 26, oy - 8));
+      if (!qhShowAllMode || isMultiSel) {{
+        const tag = item.is_borehole ? 'Скваж.' : 'Сетев.';
+        let ly = Math.max(pad.t + 22, oy - 8);
+        while (usedLabelYs.some(uy => Math.abs(uy - ly) < 14) && ly < pad.t + ph - 10) ly += 14;
+        usedLabelYs.push(ly);
+        ctx.fillStyle = qhSelectedOnlyMode ? curveColor : (isMultiSel ? '#0369a1' : '#0f172a');
+        ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillText(`${{tag}} #${{item.clean_id}}: Q=${{item.operating_q_mean}} м³/ч, H=${{item.operating_h_est}} м`, Math.min(ox + 10, w - 260), ly);
       }}
     }} else if (!qhShowAllMode && !item.active) {{
-      ctx.fillStyle = '#64748b'; ctx.font = 'bold 11.5px sans-serif'; ctx.textAlign = 'left';
-      ctx.fillText(`Агрегат #${{item.clean_id}} выключен / в резерве (Q = 0 м³/ч)`, pad.l + 12, pad.t + 28);
+      let ly = pad.t + 24 + cIdx * 16;
+      if (ly < pad.t + ph - 8) {{
+        ctx.fillStyle = qhSelectedOnlyMode ? curveColor : '#64748b';
+        ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillText(`Агрегат #${{item.clean_id}} выключен / резерв (Q = 0 м³/ч)`, pad.l + 12, ly);
+      }}
     }}
   }});
 
@@ -1092,15 +1673,16 @@ function drawPressureBand(hoverPt = null) {{
 
     pts.forEach((p, idx) => {{
       const px = xOf(p.z || 0), py = yOf(p.dp || 0);
+      const isMultiSel = multiSelectedIds.has(String(p.clean_id));
       const isWorst = idx === 0 || p.clean_id === highlightedObjectId;
       ctx.beginPath();
-      ctx.arc(px, py, isWorst ? 8 : 5, 0, Math.PI * 2);
-      ctx.fillStyle = isWorst ? '#991b1b' : 'rgba(239, 68, 68, 0.82)';
+      ctx.arc(px, py, (isMultiSel || isWorst) ? 8 : 5, 0, Math.PI * 2);
+      ctx.fillStyle = isMultiSel ? '#0284c7' : (isWorst ? '#991b1b' : 'rgba(239, 68, 68, 0.82)');
       ctx.fill();
-      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = isWorst ? 2.2 : 1; ctx.stroke();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = (isMultiSel || isWorst) ? 2.2 : 1; ctx.stroke();
 
-      if (isWorst) {{
-        ctx.fillStyle = '#7f1d1d'; ctx.font = 'bold 11.5px sans-serif'; ctx.textAlign = 'left';
+      if (isMultiSel || isWorst) {{
+        ctx.fillStyle = isMultiSel ? '#0369a1' : '#7f1d1d'; ctx.font = 'bold 11.5px sans-serif'; ctx.textAlign = 'left';
         ctx.fillText(`Узел #${{p.clean_id}} (ΔP = ${{p.dp}} м)`, Math.min(px + 10, w - 210), Math.max(pad.t + 16, py - 8));
       }}
     }});
@@ -1180,12 +1762,13 @@ function drawBottlenecksChart(hoverPt = null) {{
 
   pts.forEach((p, idx) => {{
     const px = xOf(p.v || 0), py = yOf(p.i || 0);
+    const isMultiSel = multiSelectedIds.has(String(p.clean_id));
     const isTop = idx === 0 || p.clean_id === highlightedObjectId;
-    ctx.beginPath(); ctx.arc(px, py, isTop ? 8 : 5.5, 0, Math.PI * 2);
-    ctx.fillStyle = isTop ? '#dc2626' : '#f59e0b'; ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = isTop ? 2 : 1; ctx.stroke();
-    if (isTop) {{
-      ctx.fillStyle = '#991b1b'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+    ctx.beginPath(); ctx.arc(px, py, (isMultiSel || isTop) ? 8 : 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = isMultiSel ? '#0284c7' : (isTop ? '#dc2626' : '#f59e0b'); ctx.fill();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = (isMultiSel || isTop) ? 2 : 1; ctx.stroke();
+    if (isMultiSel || isTop) {{
+      ctx.fillStyle = isMultiSel ? '#0369a1' : '#991b1b'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
       ctx.fillText(`Участок #${{p.clean_id}}: i=${{p.i}} м/км (V=${{p.v}} м/с)`, Math.min(px + 10, w - 240), Math.max(pad.t + 16, py - 8));
     }}
   }});
@@ -1585,6 +2168,16 @@ function buildContextExactAnalysisHTML(kind) {{
     const srcZ = snProps.z ?? pumpRow.source_head_m ?? '—';
     const nbPipes = (enProps.connected_pipe_ids || []).map(id => `<button type="button" class="object-link" data-map-id="${{id}}">#${{id}}</button>`).join(', ');
 
+    if (qhSelectedOnlyMode) {{
+      const selCurves = getSelectedPumpCurves();
+      const actCnt = selCurves.filter(c => c.active).length;
+      const listHtml = selCurves.slice(0, 6).map(c =>
+        `<button type="button" class="object-link" data-map-id="${{c.clean_id}}">#${{c.clean_id}}</button> (Q=${{c.operating_q_mean ?? 0}} м³/ч, H=${{c.operating_h_est ?? 0}} м)`
+      ).join(', ');
+      return `<strong>Сравнительный разбор выбранных насосов (${{selCurves.length}} шт., активных: ${{actCnt}}):</strong><br>
+      • <b>Выбранные агрегаты:</b> ${{listHtml || '—'}}.<br>
+      • <b>Навигация:</b> Нажмите на рабочую точку любого насоса на графике для перехода к его строке в таблице или «Снять выбор» для возврата к обычному режиму.`;
+    }}
     if (qhShowAllMode) {{
       const actCnt = curves.filter(c => c.active).length;
       const bhCnt = curves.filter(c => c.is_borehole).length;
@@ -1899,13 +2492,189 @@ function zoomMapAtPoint(factor, centerX, centerY) {{
   networkView.tx = centerX - (centerX - networkView.tx) * ratio;
   networkView.ty = centerY - (centerY - networkView.ty) * ratio;
   networkView.scale = newScale;
-  redrawMap();
+  scheduleMapRedraw();
+}}
+
+// Кэш предрасчитанной геометрии (дедупликация узлов + bbox труб) и оффскрин-слой базовой карты
+const mapBaseCanvas = document.createElement('canvas');
+const mapCacheState = {{ key: '', w: 0, h: 0 }};
+let mapRedrawRafId = null;
+let mapIndex = null;
+
+function buildMapSpatialIndex() {{
+  if (mapIndex) return mapIndex;
+  const hrPressures = DATA.node_hourly_pressures || {{}};
+  const badSet = new Set((networkGeo.bad_nodes || []).map(clean_object_id));
+  const srcSet = new Set(networkGeo.sources || []);
+  const tankSet = new Set(networkGeo.tanks || []);
+
+  // 1) Дедупликация узлов по clean_id (устраняет 3x дубли c/Ju/clean из geo.nodes)
+  const seenCids = new Set();
+  const nodesArr = [];
+  for (const [rawId, p] of Object.entries(networkGeo.nodes || {{}})) {{
+    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+    const cid = clean_object_id(rawId);
+    if (!cid || seenCids.has(cid)) continue;
+    seenCids.add(cid);
+    const kind = srcSet.has(cid) ? 3 : (tankSet.has(cid) ? 2 : (badSet.has(cid) ? 1 : 0));
+    const hrArr = hrPressures[rawId] || hrPressures['Ju' + cid] || hrPressures['c' + cid] || hrPressures[cid] || null;
+    nodesArr.push({{ rawId, cid, x: p[0], y: p[1], kind, hrArr }});
+  }}
+
+  // 2) Предрасчёт bounding-box для каждой трубы
+  const linksArr = [];
+  for (const entry of (networkGeo.links || [])) {{
+    const lid = entry[0], pts = entry[1];
+    if (!pts || pts.length < 2) continue;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < pts.length; i++) {{
+      const px = pts[i][0], py = pts[i][1];
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }}
+    linksArr.push({{ id: lid, pts, minX, maxX, minY, maxY }});
+  }}
+
+  mapIndex = {{ nodes: nodesArr, links: linksArr }};
+  return mapIndex;
+}}
+
+function scheduleMapRedraw() {{
+  if (mapRedrawRafId) return;
+  mapRedrawRafId = requestAnimationFrame(() => {{
+    mapRedrawRafId = null;
+    redrawMap();
+  }});
+}}
+
+function renderBaseMapLayer(w, h, dpr) {{
+  const idx = buildMapSpatialIndex();
+  const targetW = Math.round(w * dpr), targetH = Math.round(h * dpr);
+  if (mapBaseCanvas.width !== targetW || mapBaseCanvas.height !== targetH) {{
+    mapBaseCanvas.width = targetW;
+    mapBaseCanvas.height = targetH;
+  }}
+  const bctx = mapBaseCanvas.getContext('2d');
+  bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  bctx.fillStyle = '#f8fafc';
+  bctx.fillRect(0, 0, w, h);
+
+  const scale = networkView.scale;
+  const tx = networkView.tx, ty = networkView.ty;
+  const invScale = 1 / Math.max(scale, 1e-12);
+  const padWorld = 40 * invScale;
+  const wMinX = -tx * invScale - padWorld;
+  const wMaxX = (w - tx) * invScale + padWorld;
+  const wMinY = (ty - h) * invScale - padWorld;
+  const wMaxY = ty * invScale + padWorld;
+
+  const isZoomedOut = scale <= networkView.baseScale * 2.5;
+  const minSegPx = isZoomedOut ? 1.2 : 0.4;
+
+  // 1) Трубопроводы — один path с мировым bbox-отсечением и пропуском субпиксельных отрезков
+  bctx.strokeStyle = '#cbd5e1';
+  bctx.lineWidth = 1.0;
+  bctx.beginPath();
+  const links = idx.links;
+  for (let li = 0; li < links.length; li++) {{
+    const l = links[li];
+    if (l.maxX < wMinX || l.minX > wMaxX || l.maxY < wMinY || l.minY > wMaxY) continue;
+    if (isZoomedOut && (l.maxX - l.minX) * scale < 0.8 && (l.maxY - l.minY) * scale < 0.8) continue;
+    const pts = l.pts;
+    let lastX = pts[0][0] * scale + tx;
+    let lastY = ty - pts[0][1] * scale;
+    bctx.moveTo(lastX, lastY);
+    for (let k = 1; k < pts.length; k++) {{
+      const sx = pts[k][0] * scale + tx;
+      const sy = ty - pts[k][1] * scale;
+      if (k === pts.length - 1 || Math.abs(sx - lastX) + Math.abs(sy - lastY) >= minSegPx) {{
+        bctx.lineTo(sx, sy);
+        lastX = sx; lastY = sy;
+      }}
+    }}
+  }}
+  bctx.stroke();
+
+  // 2) Узлы — батчинг по типу + сеточная дедупликация перекрывающихся пикселей на отдалении
+  const cellPx = isZoomedOut ? 3 : 2;
+  const gridW = Math.ceil(w / cellPx) + 2;
+  const gridH = Math.ceil(h / cellPx) + 2;
+  const occNormal = new Uint8Array(gridW * gridH);
+  const badCoords = [];
+  const tankCoords = [];
+  const srcCoords = [];
+
+  bctx.fillStyle = '#64748b';
+  const nodes = idx.nodes;
+  const tStep = currentTimelineStep;
+  const nodeHalf = isZoomedOut ? 1.4 : 2.0;
+  const nodeSize = nodeHalf * 2;
+
+  for (let i = 0; i < nodes.length; i++) {{
+    const nd = nodes[i];
+    if (nd.x < wMinX || nd.x > wMaxX || nd.y < wMinY || nd.y > wMaxY) continue;
+    const sx = nd.x * scale + tx;
+    const sy = ty - nd.y * scale;
+    if (sx < -12 || sx > w + 12 || sy < -12 || sy > h + 12) continue;
+
+    if (nd.kind === 3) {{
+      srcCoords.push(sx, sy);
+    }} else if (nd.kind === 2) {{
+      tankCoords.push(sx, sy);
+    }} else {{
+      const pNow = (nd.hrArr && nd.hrArr[tStep] !== undefined) ? nd.hrArr[tStep] : null;
+      if (nd.kind === 1 || (pNow !== null && pNow < 0)) {{
+        badCoords.push(sx, sy);
+      }} else {{
+        const gx = (sx / cellPx) | 0;
+        const gy = (sy / cellPx) | 0;
+        if (gx >= 0 && gx < gridW && gy >= 0 && gy < gridH) {{
+          const gi = gy * gridW + gx;
+          if (occNormal[gi]) continue;
+          occNormal[gi] = 1;
+        }}
+        bctx.fillRect(sx - nodeHalf, sy - nodeHalf, nodeSize, nodeSize);
+      }}
+    }}
+  }}
+
+  if (badCoords.length) {{
+    bctx.fillStyle = '#ef4444';
+    bctx.beginPath();
+    const rBad = isZoomedOut ? 3.0 : 3.6;
+    for (let i = 0; i < badCoords.length; i += 2) {{
+      const sx = badCoords[i], sy = badCoords[i + 1];
+      bctx.moveTo(sx + rBad, sy);
+      bctx.arc(sx, sy, rBad, 0, Math.PI * 2);
+    }}
+    bctx.fill();
+  }}
+
+  if (tankCoords.length) {{
+    bctx.fillStyle = '#0284c7';
+    for (let i = 0; i < tankCoords.length; i += 2) {{
+      bctx.fillRect(tankCoords[i] - 5, tankCoords[i + 1] - 5, 10, 10);
+    }}
+  }}
+
+  if (srcCoords.length) {{
+    bctx.fillStyle = '#059669';
+    bctx.beginPath();
+    for (let i = 0; i < srcCoords.length; i += 2) {{
+      const sx = srcCoords[i], sy = srcCoords[i + 1];
+      bctx.moveTo(sx + 6, sy);
+      bctx.arc(sx, sy, 6, 0, Math.PI * 2);
+    }}
+    bctx.fill();
+  }}
 }}
 
 function ensurePulseAnimation() {{
   if (networkView.animFrameId) return;
   function tick() {{
-    if (!networkView.selectedPts) {{
+    if (!networkView.selectedPts && multiSelectedIds.size === 0) {{
       networkView.animFrameId = null;
       return;
     }}
@@ -1924,64 +2693,53 @@ function redrawMap() {{
     networkCanvas.width = targetW;
     networkCanvas.height = targetH;
   }}
+
+  const stateKey = `${{w}}|${{h}}|${{dpr}}|${{networkView.scale.toFixed(7)}}|${{networkView.tx.toFixed(1)}}|${{networkView.ty.toFixed(1)}}|${{currentTimelineStep}}`;
+  if (mapCacheState.key !== stateKey) {{
+    renderBaseMapLayer(w, h, dpr);
+    mapCacheState.key = stateKey;
+    mapCacheState.w = w;
+    mapCacheState.h = h;
+  }}
+
   const ctx = networkCanvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(mapBaseCanvas, 0, 0, w, h);
 
-  // Отрисовка трубопроводов с отсечением невидимых сегментов (предотвращает переполнение Canvas при большом зуме)
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 1.0;
-  ctx.beginPath();
-  for (const [_id, pts] of (networkGeo.links || [])) {{
-    if (!pts || pts.length < 2) continue;
-    let prevX = null, prevY = null;
-    for (let i = 0; i < pts.length; i++) {{
-      const [x, y] = screenPoint(pts[i]);
-      if (prevX !== null) {{
-        const inBounds = !(
-          (prevX < -200 && x < -200) || (prevX > w + 200 && x > w + 200) ||
-          (prevY < -200 && y < -200) || (prevY > h + 200 && y > h + 200)
-        );
-        if (inBounds) {{
-          ctx.moveTo(prevX, prevY);
-          ctx.lineTo(x, y);
-        }}
+  if (multiSelectedIds.size > 0) {{
+    const pulse = (Math.sin(networkView.pulsePhase) + 1) / 2;
+    ctx.save();
+    for (const cid of multiSelectedIds.keys()) {{
+      const pts = resolveObjectGeoPts(cid);
+      if (!pts || !pts.length) continue;
+      if (pts.length > 1) {{
+        ctx.strokeStyle = `rgba(2, 132, 199, ${{0.4 + 0.45 * pulse}})`;
+        ctx.lineWidth = 6 + 3 * pulse;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        pts.forEach((p, i) => {{ const [x, y] = screenPoint(p); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }});
+        ctx.stroke();
+        const mid = screenPoint(pts[Math.floor(pts.length / 2)]);
+        ctx.fillStyle = '#0c4a6e'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillText(`#${{cid}}`, mid[0] + 8, mid[1] - 6);
+      }} else {{
+        const [x, y] = screenPoint(pts[0]);
+        ctx.beginPath(); ctx.arc(x, y, 10 + pulse * 8, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(2, 132, 199, ${{0.32 - pulse * 0.18}})`; ctx.fill();
+        ctx.strokeStyle = '#0284c7'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = '#0284c7'; ctx.fill();
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.fillStyle = '#0c4a6e'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillText(`#${{cid}}`, x + 10, y - 6);
       }}
-      prevX = x; prevY = y;
     }}
-  }}
-  ctx.stroke();
-
-  const hrPressures = DATA.node_hourly_pressures || {{}};
-  const badSet = new Set((networkGeo.bad_nodes || []).map(clean_object_id));
-  const srcSet = new Set(networkGeo.sources || []);
-  const tankSet = new Set(networkGeo.tanks || []);
-
-  for (const [rawId, p] of Object.entries(networkGeo.nodes || {{}})) {{
-    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
-    const [x, y] = screenPoint(p);
-    if (x < -12 || x > w + 12 || y < -12 || y > h + 12) continue;
-    const cid = clean_object_id(rawId);
-    const hrArr = hrPressures[rawId] || hrPressures['c' + cid] || hrPressures[cid];
-    const pNow = (hrArr && hrArr[currentTimelineStep] !== undefined) ? hrArr[currentTimelineStep] : null;
-
-    ctx.beginPath();
-    if (srcSet.has(cid)) {{
-      ctx.fillStyle = '#059669'; ctx.arc(x, y, 6, 0, Math.PI * 2);
-    }} else if (tankSet.has(cid)) {{
-      ctx.fillStyle = '#0284c7'; ctx.rect(x - 5, y - 5, 10, 10);
-    }} else if ((pNow !== null && pNow < 0) || badSet.has(cid)) {{
-      ctx.fillStyle = '#ef4444'; ctx.arc(x, y, 3.6, 0, Math.PI * 2);
-    }} else {{
-      ctx.fillStyle = '#64748b'; ctx.arc(x, y, 2.1, 0, Math.PI * 2);
-    }}
-    ctx.fill();
+    ctx.restore();
   }}
 
   // Яркая анимация мигания (пульсации) выбранного объекта на карте
   if (networkView.selectedPts && networkView.selectedPts.length) {{
-    const pulse = (Math.sin(networkView.pulsePhase) + 1) / 2; // 0..1
+    const pulse = (Math.sin(networkView.pulsePhase) + 1) / 2;
     ctx.save();
     if (networkView.selectedPts.length > 1) {{
       ctx.strokeStyle = `rgba(239, 68, 68, ${{0.35 + 0.55 * pulse}})`;
@@ -2020,17 +2778,24 @@ function redrawMap() {{
 }}
 
 function mapFit() {{
-  const pts = Object.values(networkGeo.nodes || {{}}).filter(p => p && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-  if (!pts.length) return;
+  const idx = buildMapSpatialIndex();
+  const nodes = idx.nodes;
+  if (!nodes.length) return;
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
-  pts.forEach(([x, y]) => {{ if (x < xmin) xmin = x; if (x > xmax) xmax = x; if (y < ymin) ymin = y; if (y > ymax) ymax = y; }});
+  for (let i = 0; i < nodes.length; i++) {{
+    const x = nodes[i].x, y = nodes[i].y;
+    if (x < xmin) xmin = x;
+    if (x > xmax) xmax = x;
+    if (y < ymin) ymin = y;
+    if (y > ymax) ymax = y;
+  }}
   const {{ w, h }} = mapSize();
   const scale = Math.min((w - 48) / Math.max(xmax - xmin, 1), (h - 48) / Math.max(ymax - ymin, 1));
   networkView.baseScale = Math.max(scale, 1e-6);
   networkView.scale = networkView.baseScale;
   networkView.tx = w / 2 - ((xmin + xmax) / 2) * networkView.scale;
   networkView.ty = h / 2 + ((ymin + ymax) / 2) * networkView.scale;
-  document.getElementById('mapInfo').textContent = `Объектов с координатами: ${{pts.length.toLocaleString('ru-RU')}}`;
+  document.getElementById('mapInfo').textContent = `Узлов на карте: ${{nodes.length.toLocaleString('ru-RU')}} • Участков: ${{idx.links.length.toLocaleString('ru-RU')}}`;
   redrawMap();
 }}
 
@@ -2215,25 +2980,33 @@ function pointToSegmentDist(px, py, x1, y1, x2, y2) {{
 }}
 
 function hitTestMapObject(wx, wy) {{
-  // 1) Приоритет узлам в радиусе 10 px
-  let bestNodeId = null, bestNodeD = 10 / networkView.scale;
-  for (const [nid, p] of Object.entries(networkGeo.nodes || {{}})) {{
-    if (!p) continue;
-    const d = Math.hypot(p[0] - wx, p[1] - wy);
-    if (d < bestNodeD) {{ bestNodeD = d; bestNodeId = nid; }}
+  const idx = buildMapSpatialIndex();
+  const tol = 10 / networkView.scale;
+  const tolSq = tol * tol;
+
+  // 1) Приоритет узлам в радиусе 10 px (без sqrt в цикле)
+  let bestNodeId = null, bestNodeD2 = tolSq;
+  const nodes = idx.nodes;
+  for (let i = 0; i < nodes.length; i++) {{
+    const nd = nodes[i];
+    const dx = nd.x - wx;
+    if (dx > tol || dx < -tol) continue;
+    const dy = nd.y - wy;
+    if (dy > tol || dy < -tol) continue;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestNodeD2) {{ bestNodeD2 = d2; bestNodeId = nd.rawId; }}
   }}
   if (bestNodeId) return bestNodeId;
 
-  // 2) Прямой клик по трубе / участку (расстояние от точки клика до каждого отрезка полилинии <= 10 px)
-  let bestPipeId = null, bestPipeD = 10 / networkView.scale;
-  const links = networkGeo.links || [];
+  // 2) Прямой клик по трубе / участку с быстрой отсечкой по bbox полилинии
+  let bestPipeId = null, bestPipeD = tol;
+  const links = idx.links;
   for (let li = 0; li < links.length; li++) {{
-    const lid = links[li][0];
-    const pts = links[li][1];
-    if (!pts || pts.length < 2) continue;
+    const l = links[li];
+    if (wx < l.minX - bestPipeD || wx > l.maxX + bestPipeD || wy < l.minY - bestPipeD || wy > l.maxY + bestPipeD) continue;
+    const pts = l.pts;
     for (let k = 0; k < pts.length - 1; k++) {{
       const p1 = pts[k], p2 = pts[k + 1];
-      // Быстрая отсечка по bounding box отрезка
       const minX = Math.min(p1[0], p2[0]) - bestPipeD;
       const maxX = Math.max(p1[0], p2[0]) + bestPipeD;
       if (wx < minX || wx > maxX) continue;
@@ -2241,13 +3014,14 @@ function hitTestMapObject(wx, wy) {{
       const maxY = Math.max(p1[1], p2[1]) + bestPipeD;
       if (wy < minY || wy > maxY) continue;
       const d = pointToSegmentDist(wx, wy, p1[0], p1[1], p2[0], p2[1]);
-      if (d < bestPipeD) {{ bestPipeD = d; bestPipeId = lid; }}
+      if (d < bestPipeD) {{ bestPipeD = d; bestPipeId = l.id; }}
     }}
   }}
   return bestPipeId;
 }}
 
-// Перетаскивание карты (Pan), подсветка курсора и клик по узлам и трубам
+// Перетаскивание карты (Pan), троттлинг курсора и клик по узлам и трубам
+let lastMapHoverTs = 0;
 networkCanvas.addEventListener('mousedown', ev => {{
   networkView.dragging = true;
   networkView.moved = false;
@@ -2259,11 +3033,14 @@ window.addEventListener('mousemove', ev => {{
     networkView.moved = true;
     networkView.tx = ev.clientX - networkView.dragStartX;
     networkView.ty = ev.clientY - networkView.dragStartY;
-    redrawMap();
+    scheduleMapRedraw();
   }}
 }});
 networkCanvas.addEventListener('mousemove', ev => {{
   if (networkView.dragging) return;
+  const now = performance.now();
+  if (now - lastMapHoverTs < 75) return;
+  lastMapHoverTs = now;
   const rect = networkCanvas.getBoundingClientRect();
   const wx = (ev.clientX - rect.left - networkView.tx) / networkView.scale;
   const wy = (networkView.ty - (ev.clientY - rect.top)) / networkView.scale;
@@ -2277,7 +3054,14 @@ networkCanvas.addEventListener('click', ev => {{
   const wx = (ev.clientX - rect.left - networkView.tx) / networkView.scale;
   const wy = (networkView.ty - (ev.clientY - rect.top)) / networkView.scale;
   const hitId = hitTestMapObject(wx, wy);
-  if (hitId) focusMapObject(hitId, true);
+  if (hitId) {{
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || mapMultiSelectMode) {{
+      toggleMultiSelect('auto', hitId);
+      renderMapObjectCard(hitId);
+    }} else {{
+      focusMapObject(hitId, true);
+    }}
+  }}
 }});
 
 networkCanvas.addEventListener('wheel', ev => {{
@@ -2390,7 +3174,7 @@ const TABLE_FILTER_PRESETS = {{
     {{ id: 'underload', label: 'Недогрузка (< 75% Qном)', fn: r => String(r.regime).includes('Недогрузка') }},
     {{ id: 'overload', label: 'Перегрузка (> 115% Qном)', fn: r => String(r.regime).includes('Перегрузка') }},
     {{ id: 'imbalance', label: 'Все отклонения (Недогрузка + Перегрузка)', fn: r => String(r.regime).includes('Недогрузка') || String(r.regime).includes('Перегрузка') }},
-    {{ id: 'bep', label: 'Оптимум BEP', fn: r => String(r.regime).includes('Оптимум') }},
+    {{ id: 'bep', label: 'Оптимальная зона', fn: r => String(r.regime).includes('Оптим') }},
     {{ id: 'off', label: 'Выключены / Резерв (Q = 0)', fn: r => !r.active || Number(r.q_work) <= 0.001 }}
   ],
   valves: [
@@ -2742,7 +3526,8 @@ function renderTable() {{
   const rows = getFilteredAndSortedRows();
 
   const thead = document.getElementById('mainTableHead');
-  thead.innerHTML = '<tr>' + schema.map(c => {{
+  const chkTh = `<th style="width:34px;text-align:center;" title="Выбрать/снять все видимые строки"><input type="checkbox" onchange="toggleSelectAllVisible(this.checked)"></th>`;
+  thead.innerHTML = '<tr>' + chkTh + schema.map(c => {{
     const isSorted = currentSortKey === c.key;
     const arrow = isSorted ? (currentSortDir === 'asc' ? ' ↑' : ' ↓') : ' ↕';
     return `<th onclick="onTableColumnSort('${{c.key}}')" title="Нажмите для сортировки по столбцу «${{c.label}}»">${{c.label}}<span style="color:${{isSorted ? '#0284c7' : '#94a3b8'}};font-size:11px">${{arrow}}</span></th>`;
@@ -2754,7 +3539,7 @@ function renderTable() {{
   if (rows.length === 0) {{
     const tr = tbody.insertRow();
     const td = tr.insertCell();
-    td.colSpan = schema.length;
+    td.colSpan = schema.length + 1;
     td.style.cssText = 'text-align:center;padding:24px;color:#64748b;';
     td.innerHTML = `По выбранному фильтру записей не найдено. <button type="button" class="btn-subtle" onclick="resetTableFilters()">Показать все строки</button>`;
     return;
@@ -2769,11 +3554,17 @@ function renderTable() {{
   visibleRows.forEach(r => {{
     const tr = tbody.insertRow();
     const cidStr = String(r.clean_id);
+    const isMulti = multiSelectedIds.has(cidStr);
     if (highlightRowId && cidStr === String(highlightRowId)) {{
       tr.className = 'row-focused';
+    }} else if (isMulti) {{
+      tr.className = 'row-selected';
     }} else if (highlightIdsSet.has(cidStr)) {{
       tr.className = 'row-highlighted';
     }}
+    const tdChk = tr.insertCell();
+    tdChk.style.textAlign = 'center';
+    tdChk.innerHTML = `<input type="checkbox" ${{isMulti ? 'checked' : ''}} onchange="toggleMultiSelect('${{currentTable}}','${{cidStr}}',this.checked)" title="Выделить объект #${{cidStr}} для группового просмотра">`;
 
     schema.forEach(col => {{
       const td = tr.insertCell();
@@ -2968,12 +3759,25 @@ async function generateTableAIAnalysis() {{
 function onQHSelectChange(v) {{
   currentQHIndex = Number(v);
   qhShowAllMode = false;
+  qhSelectedOnlyMode = false;
+  updateQHModeButtons();
   clearAnalysisBox('qhAnalysis');
   drawQHCurve(currentQHIndex);
 }}
 
 function toggleQHShowAll() {{
   qhShowAllMode = !qhShowAllMode;
+  if (qhShowAllMode) qhSelectedOnlyMode = false;
+  updateQHModeButtons();
+  clearAnalysisBox('qhAnalysis');
+  drawQHCurve(currentQHIndex);
+}}
+
+function toggleQHSelectedOnly() {{
+  if (getSelectedPumpCurves().length === 0) return;
+  qhSelectedOnlyMode = !qhSelectedOnlyMode;
+  if (qhSelectedOnlyMode) qhShowAllMode = false;
+  updateQHModeButtons();
   clearAnalysisBox('qhAnalysis');
   drawQHCurve(currentQHIndex);
 }}
@@ -3007,7 +3811,11 @@ function attachInteractiveCrosshairs() {{
     const px = ev.clientX - rect.left, py = ev.clientY - rect.top;
     for (const op of (m.opPoints || [])) {{
       if (Math.hypot(op.px - px, op.py - py) < 16) {{
-        jumpToTableRowFromChart('pumps', op.item.clean_id);
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {{
+          toggleMultiSelect('pumps', op.item.clean_id);
+        }} else {{
+          jumpToTableRowFromChart('pumps', op.item.clean_id);
+        }}
         return;
       }}
     }}
@@ -3050,9 +3858,13 @@ function attachInteractiveCrosshairs() {{
       showChartTooltip(ev, `<b>Час ${{String(idx).padStart(2, '0')}}:00</b><br>Медиана P50: <b>${{yVal}} м</b><br>Коридор P10..P90: ${{m.pb.p10[idx]}} .. ${{m.pb.p90[idx]}} м`);
     }}
   }});
-  pbC.addEventListener('click', () => {{
+  pbC.addEventListener('click', ev => {{
     if (pbC._hoveredPoint && pbC._hoveredPoint.clean_id) {{
-      jumpToTableRowFromChart('nodes', pbC._hoveredPoint.clean_id);
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {{
+        toggleMultiSelect('nodes', pbC._hoveredPoint.clean_id);
+      }} else {{
+        jumpToTableRowFromChart('nodes', pbC._hoveredPoint.clean_id);
+      }}
     }}
   }});
   pbC.addEventListener('mouseleave', () => {{ hideChartTooltip(); drawPressureBand(); }});
@@ -3080,9 +3892,13 @@ function attachInteractiveCrosshairs() {{
       drawBottlenecksChart();
     }}
   }});
-  bnC.addEventListener('click', () => {{
+  bnC.addEventListener('click', ev => {{
     if (bnC._hoveredPipe && bnC._hoveredPipe.clean_id) {{
-      jumpToTableRowFromChart('pipes', bnC._hoveredPipe.clean_id);
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {{
+        toggleMultiSelect('pipes', bnC._hoveredPipe.clean_id);
+      }} else {{
+        jumpToTableRowFromChart('pipes', bnC._hoveredPipe.clean_id);
+      }}
     }}
   }});
   bnC.addEventListener('mouseleave', () => {{ hideChartTooltip(); drawBottlenecksChart(); }});

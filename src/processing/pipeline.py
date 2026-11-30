@@ -1,9 +1,51 @@
 """Основной сценарий вычисления показателей и данных графиков города (JSON + .DigWater с резервным CSV/.inp)."""
 from __future__ import annotations
 from collections import deque
+import hashlib
 import math
+import pickle
 import time
 import unicodedata
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+_CACHE_SCHEMA_VERSION = "v3.7_json_new"
+
+
+def _has_series(arr: Any) -> bool:
+    return arr is not None and len(arr) > 0
+
+
+def _series_mean_finite(arr: Any) -> float | None:
+    if not _has_series(arr):
+        return None
+    if np is not None and isinstance(arr, np.ndarray):
+        fin = arr[np.isfinite(arr)]
+        return round(float(fin.mean()), 2) if fin.size > 0 else None
+    vals = [fv for x in arr if (fv := _to_float(x)) is not None]
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _build_cache_path(
+    city_dir: Path,
+    json_path: Path | None,
+    dw_path: Path | None,
+    inp_path: Path | None,
+    top_k: int,
+    timeline_buckets: int,
+) -> Path:
+    parts = [_CACHE_SCHEMA_VERSION, str(top_k), str(timeline_buckets)]
+    for p in (json_path, dw_path, inp_path):
+        if p is not None and p.exists():
+            st = p.stat()
+            parts.append(f"{p.name}:{st.st_size}:{st.st_mtime_ns}")
+        else:
+            parts.append("none")
+    key = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return city_dir / ".aquabit_cache" / f"city_{key}.pkl"
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +142,60 @@ def _ingest_from_json_and_digwater(
     dw_res_attrs = digwater_meta.get("reservoir_attrs") or {}
     dw_tank_attrs = digwater_meta.get("tank_attrs") or {}
     dw_link_ends = digwater_meta.get("link_ends") or {}
+    # Перед циклом for item in iter_normalized_report_objects(json_path):
+    dw_dpatterns = digwater_meta.get("dpatterns") or {}
+    dw_options = digwater_meta.get("options") or {}
+    dw_dem_mult = float(dw_options.get("demand_multiplier") or 1.0)
+    dw_default_pat = str(dw_options.get("default_pattern") or "").strip()
+
+    dw_dpatterns_np: dict[str, Any] = {}
+    if np is not None:
+        idx24 = np.arange(24)
+        for pk, mults in dw_dpatterns.items():
+            if mults:
+                m_arr = np.asarray(mults, dtype=np.float32)
+                dw_dpatterns_np[pk] = m_arr[idx24 % m_arr.size] * np.float32(dw_dem_mult)
+
+    def _build_node_demand_24(dw_n_dict: dict[str, Any], fallback_base: float | None) -> Any:
+        entries = dw_n_dict.get("demand_entries") or []
+        if not entries and fallback_base is not None and abs(float(fallback_base)) > 1e-9:
+            pat = str(dw_n_dict.get("pattern") or dw_default_pat).strip()
+            entries = [(float(fallback_base), pat)]
+        if not entries:
+            return None
+        if np is not None:
+            acc = np.zeros(24, dtype=np.float32)
+            for q_base, pat_id in entries:
+                if abs(q_base) <= 1e-12:
+                    continue
+                m24 = dw_dpatterns_np.get(pat_id)
+                if m24 is None:
+                    m24 = dw_dpatterns_np.get(dw_default_pat)
+                if m24 is not None:
+                    acc += np.float32(q_base) * m24
+                else:
+                    acc += np.float32(q_base * dw_dem_mult)
+            return acc if float(acc.max()) > 1e-9 else None
+        series_24 = [0.0] * 24
+        has_pos = False
+        for q_base, pat_id in entries:
+            if abs(q_base) <= 1e-12:
+                continue
+            mults = dw_dpatterns.get(pat_id) or dw_dpatterns.get(dw_default_pat)
+            if mults:
+                n_m = len(mults)
+                for h in range(24):
+                    v = q_base * mults[h % n_m] * dw_dem_mult
+                    series_24[h] += v
+                    if v > 1e-9:
+                        has_pos = True
+            else:
+                v = q_base * dw_dem_mult
+                for h in range(24):
+                    series_24[h] += v
+                if v > 1e-9:
+                    has_pos = True
+        return series_24 if has_pos else None
 
     for item in iter_normalized_report_objects(json_path):
         oid = item["id"]
@@ -138,6 +234,8 @@ def _ingest_from_json_and_digwater(
 
             req_val = _to_float(
                 _first_present(
+                    props.get("reqP"),
+                    props.get("reqp"),
                     props.get("RequiredPressure"),
                     props.get("required_pressure"),
                     props.get("ReqPressure"),
@@ -148,7 +246,7 @@ def _ingest_from_json_and_digwater(
             )
             floors_val = _to_float(_first_present(props.get("Floors"), props.get("floors"), dw_n.get("floors")))
             if (req_val is None or req_val <= 0) and floors_val is not None and floors_val > 0:
-                # По СП 31.13330.2012 п. 5.11: 10 м на 1 этаж + 4 м на каждый последующий
+                # По СП 31.13330.2021 п. 5.11: 10 м на 1 этаж + 4 м на каждый последующий
                 req_val = 10.0 + max(0.0, float(floors_val) - 1.0) * 4.0
             if req_val is not None and req_val > 0:
                 req_p_map[oid] = float(req_val)
@@ -171,21 +269,30 @@ def _ingest_from_json_and_digwater(
             if dem_base is not None and abs(float(dem_base)) > 1e-9:
                 base_demand[oid] = float(dem_base)
 
+            dw_pats = [str(p).strip() for p in (dw_n.get("patterns") or []) if str(p).strip()]
             sch_str = str(_first_present(props.get("Pattern"), props.get("pattern"), props.get("Schedule"), dw_n.get("schedule")) or "").strip()
-            if sch_str and sch_str.lower() not in ("t", "nan", "none"):
+            if dw_pats:
+                node_schedules[oid] = dw_pats
+            elif sch_str and sch_str.lower() not in ("t", "nan", "none"):
                 node_schedules[oid] = [sch_str]
 
-            free_arr = ts.get("free_pressure") or ts.get("pressure")
+            free_arr = ts.get("free_pressure")
+            if not _has_series(free_arr):
+                free_arr = ts.get("pressure")
             head_arr = ts.get("head")
             dem_arr = ts.get("demand")
-            if free_arr:
-                node_free_head_series[oid] = _preserve_series(free_arr)
-            elif head_arr:
-                node_total_head_series[oid] = _preserve_series(head_arr)
-            if dem_arr:
-                node_demand_series[oid] = _preserve_series(dem_arr)
+            if _has_series(free_arr):
+                node_free_head_series[oid] = free_arr
+            elif _has_series(head_arr):
+                node_total_head_series[oid] = head_arr
+            if _has_series(dem_arr):
+                node_demand_series[oid] = dem_arr
+            else:
+                synth_dem = _build_node_demand_24(dw_n, dem_base)
+                if synth_dem is not None:
+                    node_demand_series[oid] = synth_dem
 
-        elif otype == "reserv":
+        elif otype in ("reserv", "rese"):
             source_ids_set.add(oid)
             dw_r = dw_res_attrs.get(cid) or dw_res_attrs.get(oid) or {}
             h_val = _to_float(
@@ -198,10 +305,8 @@ def _ingest_from_json_and_digwater(
                     dw_r.get("head_m"),
                 )
             )
-            if h_val is None and ts.get("head"):
-                h_arr = [fv for x in ts["head"] if (fv := _to_float(x)) is not None]
-                if h_arr:
-                    h_val = round(sum(h_arr) / len(h_arr), 2)
+            if h_val is None and _has_series(ts.get("head")):
+                h_val = _series_mean_finite(ts["head"])
             if h_val is not None:
                 h_val = round(float(h_val), 2)
                 elev_map.setdefault(oid, h_val)
@@ -230,10 +335,8 @@ def _ingest_from_json_and_digwater(
                     dw_t.get("head_m"),
                 )
             )
-            if h_val is None and ts.get("head"):
-                h_arr = [fv for x in ts["head"] if (fv := _to_float(x)) is not None]
-                if h_arr:
-                    h_val = round(sum(h_arr) / len(h_arr), 2)
+            if h_val is None and _has_series(ts.get("head")):
+                h_val = _series_mean_finite(ts["head"])
             if h_val is not None:
                 h_val = round(float(h_val), 2)
                 elev_map.setdefault(oid, h_val)
@@ -271,8 +374,8 @@ def _ingest_from_json_and_digwater(
                 "year": str(_first_present(props.get("year"), props.get("Year"), dw_p.get("year")) or "").strip(),
                 "is_closed_prop": is_closed_prop,
             })
-            if ts.get("flow"):
-                pipe_flow_series[oid] = _preserve_series(ts["flow"])
+            if _has_series(ts.get("flow")):
+                pipe_flow_series[oid] = ts["flow"]
 
         elif otype == "pump":
             pump_ids_set.add(oid)
@@ -280,7 +383,17 @@ def _ingest_from_json_and_digwater(
             ends = dw_link_ends.get(oid) or dw_link_ends.get(cid) or ("", "")
             sn = str(_first_present(props.get("start"), props.get("Start"), props.get("StartNode"), props.get("Node1"), props.get("start_node"), dw_pu.get("start_node"), ends[0]) or "").strip()
             en = str(_first_present(props.get("finish"), props.get("Finish"), props.get("EndNode"), props.get("Node2"), props.get("end_node"), dw_pu.get("end_node"), ends[1]) or "").strip()
-            curve_id = str(_first_present(props.get("curve"), props.get("Curve"), props.get("HeadCurve"), props.get("curve_id"), dw_pu.get("curve_id")) or "").strip()
+            curve_id = str(
+                _first_present(
+                    props.get("curv"),
+                    props.get("Curv"),
+                    props.get("curve"),
+                    props.get("Curve"),
+                    props.get("HeadCurve"),
+                    props.get("curve_id"),
+                    dw_pu.get("curve_id"),
+                ) or ""
+            ).strip()
             raw_pumps.append({
                 "pump_id": oid,
                 "clean_id": cid,
@@ -288,8 +401,8 @@ def _ingest_from_json_and_digwater(
                 "end_node": en,
                 "curve_id": curve_id,
             })
-            if ts.get("flow"):
-                pump_flow_series[oid] = _preserve_series(ts["flow"])
+            if _has_series(ts.get("flow")):
+                pump_flow_series[oid] = ts["flow"]
 
         elif otype == "valv":
             dw_v = dw_valve_attrs.get(cid) or dw_valve_attrs.get(oid) or {}
@@ -306,8 +419,8 @@ def _ingest_from_json_and_digwater(
                 "type_raw": vtype,
                 "setting": float(vset) if vset is not None else math.nan,
             })
-            if ts.get("flow"):
-                valve_flow_series[oid] = _preserve_series(ts["flow"])
+            if _has_series(ts.get("flow")):
+                valve_flow_series[oid] = ts["flow"]
 
     # Дополняем параметрами из .DigWater для узлов, которые в Report.json содержали только временные ряды
     for nid in list(node_ids_set):
@@ -330,10 +443,17 @@ def _ingest_from_json_and_digwater(
             bd = float(dw_n["base_demand_m3_h"])
             if abs(bd) > 1e-9:
                 base_demand[nid] = bd
+        if nid not in node_demand_series:
+            synth_dem = _build_node_demand_24(dw_n, base_demand.get(nid))
+            if synth_dem is not None:
+                node_demand_series[nid] = synth_dem
 
     active_nodes = set(req_p_map.keys()) | set(base_demand.keys())
     for nid, d_arr in node_demand_series.items():
-        if any(x is not None and float(x) > 1e-6 for x in d_arr):
+        if np is not None and isinstance(d_arr, np.ndarray):
+            if d_arr.size > 0 and float(np.nanmax(d_arr)) > 1e-6:
+                active_nodes.add(nid)
+        elif any(x is not None and float(x) > 1e-6 for x in d_arr):
             active_nodes.add(nid)
     # Если в Report.json и .DigWater не заданы ни demand, ни ReqPress, включаем все узлы с рассчитанным напором
     if not active_nodes:
@@ -406,6 +526,7 @@ def _ingest_from_json_and_digwater(
         "pump_ts": pump_ts,
         "pipe_ts": pipe_ts,
         "valve_ts": valve_ts,
+        "obj_names": obj_names,
     }
 
 
@@ -416,6 +537,7 @@ def process_aquabit_city_v3(
     timeline_buckets: int = 48,
     report_json_path: Path | str | None = None,
     digwater_path: Path | str | None = None,
+    use_cache: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Процессор ПК «Аквабит» v3.5:
     - Чтение результатов расчета из JSON (Report.json) и паспортов/названий/топологии из .DigWater
@@ -435,6 +557,17 @@ def process_aquabit_city_v3(
         inp_path = None
     else:
         inp_path = Path(inp_path) if inp_path else None
+
+    cache_path = _build_cache_path(raw_city_dir, resolved_json, resolved_dw, inp_path, top_k, timeline_buckets)
+    if use_cache and cache_path.exists():
+        try:
+            with cache_path.open("rb") as cf:
+                cached_facts, cached_chart = pickle.load(cf)
+            cached_facts["processing_time_sec"] = round(time.perf_counter() - t0, 2)
+            cached_facts["from_cache"] = True
+            return cached_facts, cached_chart
+        except Exception:
+            pass
 
     # 0. Приоритет источников: Report.json + .DigWater (CSV и .inp НЕ читаются при наличии JSON + .DigWater)
     has_json = bool(resolved_json is not None and resolved_json.exists())
@@ -635,6 +768,7 @@ def process_aquabit_city_v3(
                     node_schedules.setdefault(f"Ju{cid_s}", []).append(sv)
 
     if use_json_primary and json_bundle is not None:
+        obj_names.update(json_bundle.get("obj_names") or {})
         elev_map.update(json_bundle["elev_map"])
         for k, v in json_bundle["req_p_map"].items():
             req_p_map[k] = v
@@ -668,9 +802,10 @@ def process_aquabit_city_v3(
         pump_ts = json_bundle["pump_ts"]
         pipe_ts = json_bundle["pipe_ts"]
         valve_ts = json_bundle["valve_ts"]
+        _known_active_cids = {clean_object_id(k) for k in (set(req_p_map.keys()) | set(base_demand.keys()))}
         active_nodes = json_bundle["active_nodes"] | {
             nid for nid in json_bundle["node_ids_set"]
-            if clean_object_id(nid) in {clean_object_id(k) for k in (set(req_p_map.keys()) | set(base_demand.keys()))}
+            if clean_object_id(nid) in _known_active_cids
         }
     else:
         node_ids_set = csv_node_ids
@@ -1075,7 +1210,8 @@ def process_aquabit_city_v3(
         p_mean = round(hst["mean"], 2) if hst else None
         margin_m = round(p_min - req_m, 2) if (p_min is not None and req_m > 0) else None
         is_active_consumer = (nid in active_nodes) or (cid in active_clean_ids) or (req_m > 0) or (q_mean > 1e-6)
-        is_shutoff_well = (nid in inactive_well_nodes) or (cid in inactive_well_nodes) or (p_min is not None and p_min < 0 and q_mean <= 1e-6)
+        is_shutoff_well = (nid in inactive_well_nodes) or (cid in inactive_well_nodes)
+        has_hydraulic_anomaly = (p_min is not None and p_min < -3.0) or (p_max is not None and p_max > 60.0)
         is_vacuum = bool(p_min is not None and p_min < 0.0)
         deficit_abs_m = round(abs(margin_m), 2) if (margin_m is not None and margin_m < 0) else 0.0
 
@@ -1099,7 +1235,7 @@ def process_aquabit_city_v3(
         cutoff_pipe_id = cutoff_pipe_by_node.get(cid)
 
         p_category = "normal"
-        node_diag = "Нормативный гидравлический режим (СП 31.13330.2012 п. 5.11–5.13)."
+        node_diag = "Нормативный гидравлический режим (СП 31.13330.2021 п. 5.11–5.13)."
         z_disp = round(z_node, 2) if z_node is not None else "—"
         if p_min is not None:
             if p_min < -3.0:
@@ -1146,17 +1282,17 @@ def process_aquabit_city_v3(
                     nb0 = high_loss_nb[0]
                     node_diag = (
                         f"Нехватка напора для верхних этажей на {deficit_abs_m} м (ΔP={margin_m} м при положительном давлении в сети Pмин={p_min} м > 0, вакуума нет; "
-                        f"{fl_cnt or 1} эт., Pтреб={req_m} м по СП 31.13330 п. 5.11): потери на подводящей трубе #{nb0['clean_id']} составляют {nb0['headloss_gradient_m_km']} м/км (Δh={nb0.get('total_headloss_m', 0)} м, D={nb0['diameter_mm']} мм)."
+                        f"{fl_cnt or 1} эт., Pтреб={req_m} м по СП 31.13330.2021 п. 5.11): потери на подводящей трубе #{nb0['clean_id']} составляют {nb0['headloss_gradient_m_km']} м/км (Δh={nb0.get('total_headloss_m', 0)} м, D={nb0['diameter_mm']} мм)."
                     )
                 else:
                     node_diag = (
                         f"Дефицит свободного напора {deficit_abs_m} м (ΔP={margin_m} м) для {fl_cnt or 1}-эт. застройки при положительном напоре в магистрали Pмин={p_min} м "
-                        f"(вакуума нет; Pтреб={req_m} м по СП 31.13330 п. 5.11, Z={z_disp} м, трубы: {', '.join('#'+x for x in conn_pipe_ids)}). Требуется локальная ПНС (СП 31.13330 п. 5.11 Примечание 2) или закольцовка (п. 11.5)."
+                        f"(вакуума нет; Pтреб={req_m} м по СП 31.13330.2021 п. 5.11, Z={z_disp} м, трубы: {', '.join('#'+x for x in conn_pipe_ids)}). Требуется локальная ПНС (СП 31.13330.2021 п. 5.11 Примечание 2) или закольцовка (п. 11.5)."
                     )
             elif p_max is not None and p_max > 60.0:
                 p_category = "excess"
                 node_diag = (
-                    f"Избыточный свободный напор Pмакс={p_max} м (превышает предел 60 м по СП 31.13330.2012 п. 5.13) при низкой отметке Z={z_disp} м. "
+                    f"Избыточный свободный напор Pмакс={p_max} м (превышает предел 60 м по СП 31.13330.2021 п. 5.13) при низкой отметке Z={z_disp} м. "
                     f"Рекомендуется зонирование или установка PRV на вводе (участки {', '.join('#'+x for x in conn_pipe_ids)})."
                 )
 
@@ -1187,7 +1323,7 @@ def process_aquabit_city_v3(
         all_node_props[f"c{cid}"] = prop_obj
         all_node_props[f"Ju{cid}"] = prop_obj
 
-        if not is_active_consumer:
+        if not is_active_consumer and not has_hydraulic_anomaly:
             continue
 
         if p_min is not None:
@@ -1221,6 +1357,7 @@ def process_aquabit_city_v3(
             "connected_pipe_ids": conn_pipe_ids,
             "diagnostic_advice": node_diag,
             "is_shutoff_well_or_zero_demand": is_shutoff_well,
+            "is_active_consumer": is_active_consumer,
         })
 
     real_deficit_nodes = sorted(
@@ -1526,7 +1663,7 @@ def process_aquabit_city_v3(
             })
 
     # 8. Клапаны
-    valve_type_map = {"V1": "PRV", "V2": "PSV", "V3": "PBV", "V4": "FCV", "V5": "TCV", "V6": "GPV"}
+    valve_type_map = {"V1": "PRV", "V2": "PSV", "V3": "PBV", "V4": "FCV", "V5": "TCV", "V6": "GPV", "1": "PRV", "2": "PSV", "3": "PBV", "4": "FCV", "5": "TCV", "6": "GPV"}
     if not df_valve_types.empty and len(df_valve_types.columns) >= 2:
         c0, c1 = df_valve_types.columns[0], df_valve_types.columns[1]
         for vtid, vtname in zip(df_valve_types[c0], df_valve_types[c1]):
@@ -1684,16 +1821,19 @@ def process_aquabit_city_v3(
     p_min_network = round(min(p_mins_all), 2) if p_mins_all else None
     p_max_network = round(max(p_maxs_all), 2) if p_maxs_all else None
 
+    active_consumers_count = sum(1 for r in node_records if r.get("is_active_consumer", True))
+
     facts = {
         "city_name": city_name,
         "data_source_type": "json_digwater" if use_json_primary else f"csv_{topology_source}",
         "has_inp_names": bool(obj_names),
         "simulation_steps": n_steps,
+        "model_options": topo_meta.get("options") or {},
         "data_export_warnings": data_export_warnings,
         "water_balance": {
             "total_nodes_in_model": len(all_known_nodes),
-            "active_consumer_nodes": len(node_records),
-            "transit_nodes_count": max(0, len(all_known_nodes) - len(node_records)),
+            "active_consumer_nodes": active_consumers_count,
+            "transit_nodes_count": max(0, len(all_known_nodes) - active_consumers_count),
             "total_daily_consumption_m3_day": total_daily_cons,
             "peak_network_demand_m3_h": peak_network_cons,
             "peak_factor_k_hour": peak_factor_k_hour,
@@ -1773,7 +1913,7 @@ def process_aquabit_city_v3(
             "tanks_table": tanks_list,
         },
         "nodes_summary": {
-            "active_consumer_nodes_count": len(node_records),
+            "active_consumer_nodes_count": active_consumers_count,
             "total_daily_consumption_m3_day": total_daily_cons,
             "peak_hourly_network_demand_m3_h": peak_network_cons,
             "free_pressure_min_m": p_min_network,
@@ -1908,6 +2048,14 @@ def process_aquabit_city_v3(
             "valves_regimes": len(valves_table) > 0,
         },
     }
+    facts["from_cache"] = False
+    if use_cache:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            with cache_path.open("wb") as cf:
+                pickle.dump((facts, chart_payload), cf, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            pass
     return facts, chart_payload
 
 

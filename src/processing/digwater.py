@@ -1,14 +1,4 @@
-"""Чтение атрибутов, метаданных, топологии и геометрии текстового проекта AquaBit .digWater.
-
-Реализует полную спецификацию формата .DigWater:
-- Кодировка ANSI (Windows-1251) с автоопределением UTF-8;
-- Разделитель блоков данных — одиночная пустая строка;
-- Разделитель столбцов — табуляция (\\t);
-- Спецсимвол ASCII 26 (\\x1a) — разделитель строк внутри свернутого текстового списка;
-- Спецсимвол ASCII 8 (\\x08) — уникальность имен слоев (Model\\x08Junction и др.) и вложенные таблицы;
-- Извлечение названий объектов (Name), атрибутов (отметки, диаметры, шероховатости, статусы, кривые Q-H),
-  топологии (начальный/конечный узлы) и координат (из полей X/Y или hex-геометрии).
-"""
+"""Чтение атрибутов, метаданных, топологии, кривых Q-H, графиков и геометрии .digWater."""
 from __future__ import annotations
 import codecs
 import math
@@ -24,6 +14,7 @@ class DigWaterFormatError(ValueError):
 
 
 _MODEL_LAYERS = ("Junction", "Pipe", "Pump", "Valve", "Reservoir", "Tank", "Curve", "Customer", "Pattern")
+_HEX_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{24,}$")
 
 
 def _detect_digwater_encoding(path: Path) -> str:
@@ -39,7 +30,7 @@ def _detect_digwater_encoding(path: Path) -> str:
 
 
 def parse_collapsed_list(raw_cell: str) -> dict[str, str]:
-    """Разбирает свернутый список пар Ключ=Значение, разделенный спецсимволом ASCII 26 (\\x1a)."""
+    """Разбирает свернутый список пар Ключ=Значение, разделенный спецсимволом ASCII 26 (\x1a)."""
     if not raw_cell:
         return {}
     result: dict[str, str] = {}
@@ -60,7 +51,6 @@ def parse_collapsed_list(raw_cell: str) -> dict[str, str]:
 
 
 def _normalize_layer_name(raw_layer_key: str) -> str:
-    """Приводит имя слоя вида 'Model\\Junction' или 'Model\\x08Junction' к каноническому 'Model\\x08Junction'."""
     s = raw_layer_key.strip()
     if "\\" in s and "\x08" not in s:
         grp, rest = s.split("\\", 1)
@@ -90,27 +80,42 @@ def _extract_layer_name_from_token(part0: str) -> str:
     info = parse_collapsed_list(part0)
     if "Name" in info:
         return _normalize_layer_name(info["Name"])
-    pk = info.get("_primary_key", "")
-    return _normalize_layer_name(pk)
+    return _normalize_layer_name(info.get("_primary_key", ""))
 
 
 def _decode_wkb_or_hex_geometry(hex_token: str) -> list[list[float]] | None:
-    """Декодирует шестнадцатеричную геометрию (WKB / EWKB Point или LineString) из последнего столбца .digWater."""
+    """Декодирует бинарную геометрию AquaBit (Point=1 / Polyline=3) и стандартный WKB/EWKB."""
     if not hex_token:
         return None
     s = hex_token.strip()
     if s.startswith(("0x", "0X")):
         s = s[2:]
-    if len(s) < 18 or len(s) % 2 != 0:
-        return None
-    if not re.fullmatch(r"[0-9a-fA-F]+", s):
+    if len(s) < 24 or len(s) % 2 != 0:
         return None
     try:
         buf = bytes.fromhex(s)
     except ValueError:
         return None
 
-    # Попытка 1: стандартный WKB / EWKB (первый байт 0x00 = big-endian, 0x01 = little-endian)
+    # 1. Нативный формат AquaBit: uint32 type (1=Point, 3=Polyline), uint32 n_parts, uint32 n_pts, далее <dd...
+    if len(buf) >= 28:
+        try:
+            g_type, n_parts, n_pts = struct.unpack("<III", buf[:12])
+            if g_type in (1, 3) and 1 <= n_parts <= 64 and 1 <= n_pts <= 10000:
+                offset = 12
+                if len(buf) >= offset + n_pts * 16:
+                    pts: list[list[float]] = []
+                    for _ in range(n_pts):
+                        x, y = struct.unpack("<dd", buf[offset : offset + 16])
+                        offset += 16
+                        if math.isfinite(x) and math.isfinite(y) and abs(x) < 1e12 and abs(y) < 1e12:
+                            pts.append([round(float(x), 4), round(float(y), 4)])
+                    if pts and (g_type == 1 or len(pts) >= 2):
+                        return pts
+        except struct.error:
+            pass
+
+    # 2. Фоллбек на стандартный WKB / EWKB
     if buf[0] in (0, 1) and len(buf) >= 21:
         endian = "<" if buf[0] == 1 else ">"
         try:
@@ -119,22 +124,20 @@ def _decode_wkb_or_hex_geometry(hex_token: str) -> list[list[float]] | None:
             has_z = bool(raw_type & 0x80000000) or (1000 <= (raw_type & 0xFFFF) < 2000) or (3000 <= (raw_type & 0xFFFF) < 4000)
             has_m = bool(raw_type & 0x40000000) or (2000 <= (raw_type & 0xFFFF) < 4000)
             base_type = (raw_type & 0xFFFF) % 1000
-            offset = 5
-            if has_srid:
-                offset += 4
+            offset = 5 + (4 if has_srid else 0)
             dims = 2 + (1 if has_z else 0) + (1 if has_m else 0)
             step = 8 * dims
 
-            if base_type == 1 and len(buf) >= offset + step:  # Point
+            if base_type == 1 and len(buf) >= offset + step:
                 coords = struct.unpack(endian + ("d" * dims), buf[offset : offset + step])
                 x, y = float(coords[0]), float(coords[1])
                 if math.isfinite(x) and math.isfinite(y) and (abs(x) > 1e-9 or abs(y) > 1e-9):
                     return [[round(x, 4), round(y, 4)]]
-            elif base_type == 2 and len(buf) >= offset + 4:  # LineString
+            elif base_type == 2 and len(buf) >= offset + 4:
                 n_pts = struct.unpack(endian + "I", buf[offset : offset + 4])[0]
                 offset += 4
                 if 1 <= n_pts <= 10000 and len(buf) >= offset + n_pts * step:
-                    pts: list[list[float]] = []
+                    pts = []
                     for _ in range(n_pts):
                         coords = struct.unpack(endian + ("d" * dims), buf[offset : offset + step])
                         offset += step
@@ -150,24 +153,23 @@ def _decode_wkb_or_hex_geometry(hex_token: str) -> list[list[float]] | None:
 
 
 def _extract_column_names(raw_tokens: list[str]) -> list[str]:
-    """Извлекает имена столбцов с сохранением их позиций (без сдвига при пустых колонках)."""
-    # Убираем только хвостовые пустые табуляции
+    """Извлекает только реально хранимые в строках колонки (исключая виртуальные с Method=)."""
     end = len(raw_tokens)
     while end > 0 and not raw_tokens[end - 1].strip():
         end -= 1
     cols: list[str] = []
     for idx, part in enumerate(raw_tokens[:end]):
-        name = part.split("\x1a", 1)[0].split("=", 1)[0].strip()
+        meta_parts = part.split("\x1a")
+        # Столбцы с Method=... — расчётные/виртуальные, AquaBit не записывает их в строки данных
+        if any(mp.strip().lower().startswith("method=") and mp.strip().split("=", 1)[1] for mp in meta_parts[1:]):
+            continue
+        name = meta_parts[0].split("=", 1)[0].strip()
         cols.append(name if name else f"_col_{idx}")
     return cols
 
 
 def iter_digwater_objects(path: Path | str) -> Iterator[tuple[str, str, dict[str, str]]]:
-    """Потоково обходит объекты всех слоёв файла .digWater, выдавая (layer, object_id, fields).
-
-    Поддерживает как однострочный заголовок слоя (дескриптор слоя и колонки через табуляцию),
-    так и двухстрочный заголовок по спецификации CGLayer (строка 1 — слой, строка 2 — колонки).
-    """
+    """Потоково обходит объекты всех слоёв файла .digWater, выдавая (layer, object_id, fields)."""
     path = Path(path)
     if not path.exists() or not path.is_file():
         return
@@ -197,7 +199,6 @@ def iter_digwater_objects(path: Path | str) -> Iterator[tuple[str, str, dict[str
 
             if awaiting_columns_line and layer is not None and not parts[0].lstrip().isdigit():
                 first_col = parts[0].split("\x1a", 1)[0].split("=", 1)[0].strip().lower()
-                # В двухстрочном заголовке CGLayer первый столбец (ID / Код / пустой) относится к parts[0] строки данных
                 if first_col in ("", "id", "код", "objid", "objectid", "#"):
                     columns = _extract_column_names(parts[1:])
                 else:
@@ -209,10 +210,12 @@ def iter_digwater_objects(path: Path | str) -> Iterator[tuple[str, str, dict[str
                 continue
 
             obj_id = parts[0].strip()
-            fields = dict(zip(columns, parts[1 : 1 + len(columns)]))
-            # Если после колонок идет шестнадцатеричная геометрия, сохраняем её под служебным ключом _hex_geom
-            if len(parts) > 1 + len(columns):
-                for tail_part in parts[1 + len(columns) :]:
+            cells = parts[1:]
+            fields = dict(zip(columns, cells[: len(columns)]))
+
+            # Хвостовая геометрия (последнее поле за пределами хранимых колонок)
+            if len(cells) > len(columns):
+                for tail_part in cells[len(columns) :]:
                     tail_geom = tail_part.strip()
                     if tail_geom:
                         fields["_hex_geom"] = tail_geom
@@ -256,8 +259,45 @@ def _safe_float(val: Any) -> float | None:
         return None
 
 
+def _parse_float_list(raw: str) -> list[float]:
+    if not raw:
+        return []
+    out: list[float] = []
+    for tok in re.split(r"[\x1a;]+", raw):
+        t = tok.strip()
+        if not t:
+            continue
+        if "=" in t:
+            t = t.split("=", 1)[1].strip()
+        fv = _safe_float(t)
+        if fv is not None:
+            out.append(fv)
+    return out
+
+
+def _parse_demand_entries(raw_demand: str, raw_pattern: str) -> list[tuple[float, str]]:
+    """Разбирает Group=Demand поля (одиночные или \x1a-списки пар (отбор, график))."""
+    if not raw_demand:
+        return []
+    dem_tokens = [t.strip() for t in raw_demand.split("\x1a")]
+    pat_tokens = [t.strip() for t in raw_pattern.split("\x1a")] if raw_pattern else []
+    entries: list[tuple[float, str]] = []
+    for idx, d_tok in enumerate(dem_tokens):
+        if not d_tok:
+            continue
+        if "=" in d_tok:
+            d_tok = d_tok.split("=", 1)[1].strip()
+        qv = _safe_float(d_tok)
+        if qv is None:
+            continue
+        p_tok = pat_tokens[idx] if idx < len(pat_tokens) else (pat_tokens[-1] if pat_tokens else "")
+        if "=" in p_tok:
+            p_tok = p_tok.split("=", 1)[0].strip()
+        entries.append((float(qv), p_tok.strip()))
+    return entries
+
+
 def _get_field_ci(fields: dict[str, str], *candidates: str) -> str:
-    """Регистронезависимый поиск значения поля в словаре атрибутов .digWater."""
     for c in candidates:
         if c in fields and fields[c] != "":
             return fields[c]
@@ -282,6 +322,7 @@ _LAYER_ID_PREFIXES: dict[str, tuple[str, ...]] = {
     "Reservoir": ("e", "Re"),
     "Tank": ("k", "Ta"),
     "Curve": ("u",),
+    "QHCurve": ("u",),
     "Customer": ("c", "Ju"),
 }
 
@@ -297,12 +338,20 @@ def parse_digwater_metadata_and_topology(
     pipe_ids_set: set[str] | None = None,
     pump_ids_set: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Полный разбор .DigWater: метаданные модели, имена объектов, дополнительные свойства,
-    топология связей (Начальный/Конечный узел), статусы перекрытых участков, потребители и координаты.
+    """Полный разбор .DigWater: паспорта объектов, Group=Demand, Table\x08QHCurve,
+    Table\x08DPattern, Model\x08Option, статусы, топология и нативная геометрия.
     """
     meta: dict[str, Any] = {
         "model_info": {},
         "layer_groups": {},
+        "options": {},
+        "status_lookup": {},
+        "headloss_lookup": {},
+        "vol_unit_lookup": {},
+        "dem_zones": {},
+        "dpatterns": {},
+        "ppatterns": {},
+        "spatterns": {},
         "names": {},
         "links": [],
         "nodes": {},
@@ -325,7 +374,6 @@ def parse_digwater_metadata_and_topology(
     if not path.exists() or not path.is_file():
         return meta
 
-    # Читаем блок 1 (Общая информация) и блок 2 (Группы слоев)
     enc = _detect_digwater_encoding(path)
     with path.open("r", encoding=enc, errors="replace", newline="") as stream:
         block_idx = 0
@@ -350,12 +398,81 @@ def parse_digwater_metadata_and_topology(
                     meta["layer_groups"][k.strip()] = v.strip()
 
     raw_links: list[tuple[str, str, str, list[list[float]] | None]] = []
+    pending_status_checks: list[tuple[str, str, str]] = []  # (short_layer, cid, status_raw)
 
     for layer, object_id, fields in iter_digwater_objects(path):
+        if layer.startswith(("Edit\x08", "Legend\x08", "Satellite\x08", "Overlay\x08")):
+            continue
         cid = clean_object_id(object_id)
         if not cid:
             continue
-        short_layer = layer.split("\x08", 1)[1] if "\x08" in layer else layer
+        group_name, short_layer = layer.split("\x08", 1) if "\x08" in layer else ("", layer)
+
+        # --- Справочники Settings ---
+        if group_name == "Settings":
+            if short_layer == "Status":
+                meta["status_lookup"][cid] = {
+                    "Name": fields.get("Name", "").strip(),
+                    "Pipe": fields.get("Pipe", "").strip(),
+                    "Pump": fields.get("Pump", "").strip(),
+                    "Valve": fields.get("Valve", "").strip(),
+                }
+            elif short_layer == "Headloss":
+                meta["headloss_lookup"][cid] = (fields.get("Name", "").strip(), fields.get("Capt", "").strip())
+            elif short_layer == "VolUnit":
+                meta["vol_unit_lookup"][cid] = (fields.get("Name", "").strip(), fields.get("Capt", "").strip())
+            continue
+
+        # --- Таблицы кривых и графиков (Table\x08*) ---
+        if group_name == "Table":
+            nm = clean_object_name(fields.get("Name", ""))
+            if short_layer in ("QHCurve", "Curve"):
+                xs = _parse_float_list(fields.get("X", ""))
+                ys = _parse_float_list(fields.get("Y", ""))
+                pts = list(zip(xs, ys))
+                if pts:
+                    meta["qh_curves"][cid] = pts
+                    meta["qh_curves"][f"u{cid}"] = pts
+                    if nm:
+                        meta["qh_curves"].setdefault(nm, pts)
+                        meta["names"].setdefault(cid, nm)
+            elif short_layer == "DPattern":
+                vals = _parse_float_list(fields.get("Data", ""))
+                if vals:
+                    meta["dpatterns"][cid] = vals
+                    if nm:
+                        meta["dpatterns"][nm] = vals
+            elif short_layer == "PPattern":
+                vals = _parse_float_list(fields.get("Data", ""))
+                if vals:
+                    meta["ppatterns"][cid] = vals
+            elif short_layer == "SPattern":
+                vals = _parse_float_list(fields.get("Data", ""))
+                if vals:
+                    meta["spatterns"][cid] = vals
+            continue
+
+        # --- Настройки расчёта и зоны потребления ---
+        if short_layer == "Option":
+            meta["options"] = {
+                "duration_sec": _safe_float(fields.get("Duration")),
+                "hydraulic_timestep_sec": _safe_float(fields.get("Hydraulic Timestep")),
+                "pattern_timestep_sec": _safe_float(fields.get("Pattern Timestep")),
+                "report_timestep_sec": _safe_float(fields.get("Report Timestep")),
+                "demand_multiplier": _safe_float(fields.get("Demand Multiplier")) or 1.0,
+                "headloss_code": str(fields.get("Headloss") or "").strip(),
+                "vol_unit_code": str(fields.get("VolUnit") or "").strip(),
+                "default_pattern": str(fields.get("Pattern") or "").strip(),
+                "raw": {k: v for k, v in fields.items() if v != ""},
+            }
+            continue
+
+        if short_layer == "DemZone":
+            meta["dem_zones"][cid] = {
+                "name": clean_object_name(fields.get("Name", "")),
+                "norm_volume": _safe_float(fields.get("NormVolume")),
+            }
+            continue
 
         raw_name = _get_field_ci(fields, "Name", "Наименование", "Имя", "Caption", "Title").strip()
         clean_nm = clean_object_name(raw_name)
@@ -365,9 +482,8 @@ def parse_digwater_metadata_and_topology(
             for pref in _LAYER_ID_PREFIXES[short_layer]:
                 meta["names"][f"{pref}{cid}"] = clean_nm
 
-        # Извлечение координат из X/Y или hex-геометрии
-        xv = _safe_float(_get_field_ci(fields, "X", "CoordX", "Lon"))
-        yv = _safe_float(_get_field_ci(fields, "Y", "CoordY", "Lat"))
+        xv = _safe_float(fields.get("X")) if "X" in fields else None
+        yv = _safe_float(fields.get("Y")) if "Y" in fields else None
         geom_pts = _decode_wkb_or_hex_geometry(fields.get("_hex_geom", ""))
 
         if short_layer in ("Junction", "Reservoir", "Tank"):
@@ -382,13 +498,16 @@ def parse_digwater_metadata_and_topology(
                     meta["nodes"][f"c{cid}"] = pt
                     meta["nodes"][f"Ju{cid}"] = pt
 
-            elev_v = _safe_float(_get_field_ci(fields, "Elev", "Elevation", "Z", "Отметка", "Высота"))
-            req_p = _safe_float(_get_field_ci(fields, "ReqPress", "RequiredPressure", "FreeHead", "ReqHead", "Требуемый"))
-            floors_v = _safe_float(_get_field_ci(fields, "Floors", "Stage", "Этажность", "Этажи"))
-            demand_v = _safe_float(_get_field_ci(fields, "Demand", "BaseDemand", "Потребление", "Расход"))
-            pattern_v = _get_field_ci(fields, "Pattern", "Schedule", "График").strip()
-            head_v = _safe_float(_get_field_ci(fields, "Head", "H", "Напор", "Level"))
-            addr_v = _get_field_ci(fields, "Address", "Адрес", "Street", "Улица").strip()
+            elev_v = _safe_float(fields.get("Elevation") or fields.get("Elev") or _get_field_ci(fields, "Z", "Отметка"))
+            req_p = _safe_float(fields.get("ReqPress") or fields.get("RequiredPressure"))
+            floors_v = _safe_float(fields.get("Floors") or fields.get("Этажность"))
+            raw_dem = fields.get("Demand") or _get_field_ci(fields, "BaseDemand", "Потребление", "Расход")
+            raw_pat = fields.get("Pattern") or _get_field_ci(fields, "Schedule", "График")
+            demand_entries = _parse_demand_entries(raw_dem, raw_pat)
+            demand_sum = sum(q for q, _ in demand_entries) if demand_entries else _safe_float(raw_dem)
+            patterns_list = [p for _, p in demand_entries if p]
+            head_v = _safe_float(_get_field_ci(fields, "Head", "H", "Напор", "InitLevel", "Level"))
+            addr_v = _get_field_ci(fields, "Addr", "Address", "Адрес", "Street", "Улица").strip()
 
             attr_dict = {
                 "id": cid,
@@ -399,15 +518,17 @@ def parse_digwater_metadata_and_topology(
                 "req_press": req_p,
                 "required_pressure_m": req_p,
                 "floors": int(round(floors_v)) if floors_v and floors_v > 0 else None,
-                "demand": demand_v,
-                "base_demand_m3_h": demand_v,
-                "pattern": pattern_v,
-                "schedule": pattern_v,
+                "demand": demand_sum,
+                "base_demand_m3_h": demand_sum,
+                "demand_entries": demand_entries,
+                "pattern": patterns_list[0] if patterns_list else raw_pat.strip(),
+                "patterns": patterns_list,
+                "schedule": patterns_list[0] if patterns_list else raw_pat.strip(),
+                "dem_zone": fields.get("DemZone", "").strip(),
                 "head": head_v,
                 "head_m": head_v if head_v is not None else elev_v,
                 "x": pt[0] if pt else None,
                 "y": pt[1] if pt else None,
-                "raw_fields": {k: v for k, v in fields.items() if k != "_hex_geom" and v != ""},
             }
             if short_layer == "Junction":
                 meta["node_attrs"][cid] = attr_dict
@@ -425,18 +546,13 @@ def parse_digwater_metadata_and_topology(
                     meta["nodes"][f"Ta{cid}"] = pt
 
         elif short_layer == "Customer":
-            # Потребители, привязанные к узлам сети (дополняют имя, отбор и этажность узла)
             node_ref = clean_object_id(_get_field_ci(fields, "Node", "Junction", "Junc", "Узел", "NodeID").strip())
             dem_c = _safe_float(_get_field_ci(fields, "Demand", "BaseDemand", "Потребление", "Расход"))
             fl_c = _safe_float(_get_field_ci(fields, "Floors", "Stage", "Этажность", "Этажи"))
             addr_c = _get_field_ci(fields, "Address", "Адрес", "Street", "Улица").strip()
             meta["customer_attrs"][cid] = {
-                "id": cid,
-                "name": clean_nm,
-                "node_id": node_ref,
-                "demand": dem_c,
-                "floors": int(round(fl_c)) if fl_c and fl_c > 0 else None,
-                "address": addr_c,
+                "id": cid, "name": clean_nm, "node_id": node_ref,
+                "demand": dem_c, "floors": int(round(fl_c)) if fl_c and fl_c > 0 else None, "address": addr_c,
             }
             if node_ref:
                 if clean_nm:
@@ -449,8 +565,6 @@ def parse_digwater_metadata_and_topology(
                     n_entry["demand"] = n_entry["base_demand_m3_h"]
                 if fl_c and fl_c > 0 and not n_entry.get("floors"):
                     n_entry["floors"] = int(round(fl_c))
-                if addr_c and not n_entry.get("address"):
-                    n_entry["address"] = addr_c
 
         elif short_layer in ("Pipe", "Pump", "Valve"):
             sn_raw = _get_field_ci(fields, "Start", "Node1", "StartNode", "FromNode", "Начало").strip()
@@ -459,98 +573,87 @@ def parse_digwater_metadata_and_topology(
             en_cid = clean_object_id(en_raw)
             ltype = short_layer.upper()
             if sn_cid and en_cid:
-                layer_keys = [cid, object_id] + [f"{pref}{cid}" for pref in _LAYER_ID_PREFIXES[short_layer]]
-                for key_id in layer_keys:
+                for key_id in [cid, object_id] + [f"{pref}{cid}" for pref in _LAYER_ID_PREFIXES[short_layer]]:
                     meta["link_ends"][key_id] = (sn_cid, en_cid, ltype)
 
-            status_raw = _get_field_ci(fields, "Status", "State", "Статус", "IsClosed", "Closed").strip().upper()
-            is_closed = status_raw in ("CLOSED", "ЗАКРЫТ", "ЗАКРЫТА", "ВЫКЛ", "OFF", "0", "FALSE")
+            status_raw = fields.get("Status", "").strip()
+            if status_raw:
+                pending_status_checks.append((short_layer, cid, status_raw))
+            is_closed = status_raw.upper() in ("CLOSED", "ЗАКРЫТ", "ЗАКРЫТА", "ВЫКЛ", "OFF", "FALSE")
 
             if short_layer == "Pipe":
                 if is_closed:
-                    meta["closed_links"].add(cid)
-                    meta["closed_links"].add(f"e{cid}")
-                    meta["closed_links"].add(f"Pi{cid}")
-                d_val = _safe_float(_get_field_ci(fields, "Diam", "Diameter", "D", "Диаметр"))
-                l_val = _safe_float(_get_field_ci(fields, "Len", "Length", "L", "Длина"))
-                c_val = _safe_float(_get_field_ci(fields, "Rough", "Roughness", "C", "Шероховатость"))
+                    meta["closed_links"].update((cid, f"e{cid}", f"Pi{cid}"))
+                d_val = _safe_float(_get_field_ci(fields, "Diameter", "Diam", "D", "Диаметр"))
+                l_val = _safe_float(_get_field_ci(fields, "Length", "Len", "L", "Длина"))
+                c_val = _safe_float(_get_field_ci(fields, "Roughness", "Rough", "C", "Шероховатость"))
                 meta["pipe_attrs"][cid] = {
-                    "id": cid,
-                    "name": clean_nm,
-                    "start": sn_cid,
-                    "finish": en_cid,
-                    "start_node": sn_cid,
-                    "end_node": en_cid,
-                    "diam": d_val,
-                    "diameter_mm": d_val,
-                    "len": l_val,
-                    "length_m": l_val,
-                    "rough": c_val,
-                    "roughness_c": c_val,
-                    "material": _get_field_ci(fields, "Material", "Материал").strip(),
-                    "year": _get_field_ci(fields, "Year", "Год").strip(),
+                    "id": cid, "name": clean_nm,
+                    "start": sn_cid, "finish": en_cid, "start_node": sn_cid, "end_node": en_cid,
+                    "diam": d_val, "diameter_mm": d_val, "len": l_val, "length_m": l_val,
+                    "rough": c_val, "roughness_c": c_val,
+                    "material": fields.get("Material", "").strip(),
+                    "status_raw": status_raw,
                     "status": "CLOSED" if is_closed else "OPEN",
                     "is_closed": is_closed,
-                    "raw_fields": {k: v for k, v in fields.items() if k != "_hex_geom" and v != ""},
                 }
                 raw_links.append((cid, sn_cid, en_cid, geom_pts))
             elif short_layer == "Pump":
-                curve_id = clean_object_id(_get_field_ci(fields, "Curve", "HCurve", "QH", "Кривая").strip())
-                q_nom_f = _safe_float(_get_field_ci(fields, "Q", "Qnom", "Flow", "Подача"))
-                h_nom_f = _safe_float(_get_field_ci(fields, "H", "Hnom", "Head", "Напор"))
+                curve_id = clean_object_id(fields.get("Curve", "").strip())
                 meta["pump_attrs"][cid] = {
-                    "id": cid,
-                    "name": clean_nm,
-                    "start": sn_cid,
-                    "finish": en_cid,
-                    "start_node": sn_cid,
-                    "end_node": en_cid,
+                    "id": cid, "name": clean_nm,
+                    "start": sn_cid, "finish": en_cid, "start_node": sn_cid, "end_node": en_cid,
                     "curve_id": curve_id,
-                    "q_nom": q_nom_f,
-                    "h_nom": h_nom_f,
+                    "pattern_id": fields.get("Pattern", "").strip(),
+                    "press_pattern_id": fields.get("PressPattern", "").strip(),
+                    "pump_group_id": fields.get("PumpGroup", "").strip(),
+                    "status_raw": status_raw,
                     "status": "CLOSED" if is_closed else "OPEN",
-                    "raw_fields": {k: v for k, v in fields.items() if k != "_hex_geom" and v != ""},
                 }
-                if q_nom_f and h_nom_f and q_nom_f > 0 and h_nom_f > 0:
-                    meta["qh_curves"].setdefault(curve_id or cid, []).append((q_nom_f, h_nom_f))
                 raw_links.append((cid, sn_cid, en_cid, geom_pts))
             elif short_layer == "Valve":
                 vtype = _get_field_ci(fields, "Type", "ValveType", "Тип").strip() or "PRV"
                 vset = _safe_float(_get_field_ci(fields, "Setting", "Set", "Уставка", "Настройка"))
                 meta["valve_attrs"][cid] = {
-                    "id": cid,
-                    "name": clean_nm,
-                    "start": sn_cid,
-                    "finish": en_cid,
-                    "start_node": sn_cid,
-                    "end_node": en_cid,
-                    "type": vtype,
-                    "type_code": vtype,
-                    "setting": vset,
+                    "id": cid, "name": clean_nm,
+                    "start": sn_cid, "finish": en_cid, "start_node": sn_cid, "end_node": en_cid,
+                    "type": vtype, "type_code": vtype, "setting": vset,
+                    "status_raw": status_raw,
                     "status": "CLOSED" if is_closed else "OPEN",
-                    "raw_fields": {k: v for k, v in fields.items() if k != "_hex_geom" and v != ""},
                 }
                 raw_links.append((cid, sn_cid, en_cid, geom_pts))
 
         elif short_layer == "Curve":
-            # Разбор кривых Q-H из слоя Model\x08Curve (включая вложенные таблицы через \x08 или \x1a)
-            pts: list[tuple[float, float]] = []
-            for v in fields.values():
-                if "\x08" in v or "\x1a" in v:
-                    for token in re.split(r"[\x08\x1a;]+", v):
-                        nums = re.findall(r"[-+]?\d+(?:[.,]\d+)?", token)
-                        if len(nums) >= 2:
-                            qv = _safe_float(nums[0])
-                            hv = _safe_float(nums[1])
-                            if qv is not None and hv is not None:
-                                pts.append((qv, hv))
-            qv_direct = _safe_float(_get_field_ci(fields, "Q", "Flow", "X", "Подача"))
-            hv_direct = _safe_float(_get_field_ci(fields, "H", "Head", "Y", "Напор"))
-            if qv_direct is not None and hv_direct is not None:
-                pts.append((qv_direct, hv_direct))
+            xs = _parse_float_list(fields.get("X", ""))
+            ys = _parse_float_list(fields.get("Y", ""))
+            pts = list(zip(xs, ys))
             if pts:
-                meta["qh_curves"].setdefault(cid, []).extend(pts)
-                meta["qh_curves"].setdefault(f"u{cid}", []).extend(pts)
+                meta["qh_curves"][cid] = pts
+                meta["qh_curves"][f"u{cid}"] = pts
+
+    # Доразрешаем числовые коды Status через Settings\x08Status
+    status_lookup = meta["status_lookup"]
+    for short_layer, cid, st_raw in pending_status_checks:
+        st_rec = status_lookup.get(st_raw)
+        if not st_rec:
+            continue
+        st_txt = (st_rec.get(short_layer) or st_rec.get("Name") or "").lower()
+        is_cl = any(w in st_txt for w in ("закрыт", "closed", "выкл", "off"))
+        if is_cl and short_layer == "Pipe":
+            meta["closed_links"].update((cid, f"e{cid}", f"Pi{cid}"))
+            if cid in meta["pipe_attrs"]:
+                meta["pipe_attrs"][cid]["is_closed"] = True
+                meta["pipe_attrs"][cid]["status"] = "CLOSED"
+
+    # Расшифровка настроек модели (формула потерь, единицы)
+    opts = meta["options"]
+    if opts:
+        hl_pair = meta["headloss_lookup"].get(opts.get("headloss_code", ""))
+        vu_pair = meta["vol_unit_lookup"].get(opts.get("vol_unit_code", ""))
+        if hl_pair:
+            opts["headloss_formula"] = f"{hl_pair[1]} ({hl_pair[0]})" if hl_pair[1] else hl_pair[0]
+        if vu_pair:
+            opts["vol_unit"] = f"{vu_pair[1]} ({vu_pair[0]})" if vu_pair[1] else vu_pair[0]
 
     for lid, sn_cid, en_cid, geom_pts in raw_links:
         if geom_pts and len(geom_pts) >= 2:
