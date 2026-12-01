@@ -1,5 +1,6 @@
-"""Формирование контекста модели (с RAG-слоем СП 31.13330 в Qdrant) и извлечение настроек дашборда."""
+"""Формирование Ontology-Grounded GraphRAG контекста (СП 31.13330.2021), промптов и парсинга дашбордов."""
 from __future__ import annotations
+import datetime as dt
 import json
 import re
 from typing import Any
@@ -7,8 +8,9 @@ from typing import Any
 from processing.identifiers import clean_object_id, clean_object_name
 
 try:
-    from rag.retriever import retrieve_norms_for_facts
+    from rag.retriever import build_ontology_grounded_graph_rag, retrieve_norms_for_facts
 except Exception:
+    build_ontology_grounded_graph_rag = None  # type: ignore[assignment]
     retrieve_norms_for_facts = None  # type: ignore[assignment]
 
 try:
@@ -21,13 +23,20 @@ def build_enriched_ai_context(
     facts: dict[str, Any],
     arg2: Any = None,
     arg3: Any = None,
+    *,
+    retriever: Any = None,
 ) -> dict[str, Any]:
-    """Формирует обогащенный графовый контекст для LLM (с цепочками Скважина -> Насос -> Коллектор -> Труба
-    и нормативными пунктами СП 31.13330 из Qdrant RAG), позволяющий модели делать однозначные инженерные выводы.
-    Поддерживает вызов как (facts, triggered_rules, problem_domains), так и (facts, ranked_domains, triggered_rules)."""
+    """Формирует обогащённый Ontology-Grounded GraphRAG контекст для локальной LLM.
+    Последовательно:
+      1) Извлекает причинно-следственные подграфы (Источник -> Насос -> Коллектор -> Труба, Труба -> Узел);
+      2) Связывает с правилами онтологии и физическими ограничениями;
+      3) Извлекает целевые пункты СП 31.13330.2021 из Qdrant;
+      4) Упаковывает и компактные структуры, и человекочитаемое досье без snake_case-утечек.
+    """
     pa = facts.get("pressure_analysis", {})
     ppa = facts.get("pipes_analysis", {})
     pma = facts.get("pumps_analysis", {})
+    vra = facts.get("valves_and_reservoirs_analysis", {})
     under = pma.get("underloaded_pumps", [])
     over = pma.get("overloaded_pumps", [])
 
@@ -104,25 +113,57 @@ def build_enriched_ai_context(
         if k in wb_raw and wb_raw[k] is not None
     }
 
-    normative_clauses: list[dict[str, Any]] = []
-    if retrieve_norms_for_facts is not None:
+    graph_rag_pack: dict[str, Any] = {
+        "pipeline_mode": "fallback_no_rag",
+        "doc_version": "2021",
+        "evidence_bundles": [],
+        "normative_clauses": [],
+        "retrieved_contexts": [],
+        "trace": [],
+    }
+    if build_ontology_grounded_graph_rag is not None:
         try:
-            normative_clauses = retrieve_norms_for_facts(facts, triggered_rules, top_k=7)
+            graph_rag_pack = build_ontology_grounded_graph_rag(
+                facts,
+                triggered_rules,
+                retriever=retriever,
+                max_chains_per_group=4,
+            )
         except Exception:
-            normative_clauses = []
+            pass
+    elif retrieve_norms_for_facts is not None:
+        try:
+            cls = retrieve_norms_for_facts(facts, triggered_rules, retriever=retriever, top_k=8)
+            graph_rag_pack["normative_clauses"] = cls
+            graph_rag_pack["retrieved_contexts"] = [
+                f"[{c.get('document', 'СП 31.13330.2021')} п. {c.get('clause_id')}] {c.get('text', '')}"
+                for c in cls
+            ]
+        except Exception:
+            pass
 
-    return {
+    normative_clauses = graph_rag_pack.get("normative_clauses") or []
+    report_date = dt.datetime.now().strftime("%d.%m.%Y")
+
+    enriched = {
         "city": facts.get("city_name"),
+        "report_date": report_date,
         "data_source": facts.get("data_source_type", "json_digwater"),
+        "rag_mode": graph_rag_pack.get("pipeline_mode", "ontology_grounded_graphrag_v2"),
         "normative_sp31_rag_clauses": [
             {
                 "clause_id": c.get("clause_id"),
+                "document": c.get("document", "СП 31.13330.2021"),
                 "title": c.get("title"),
                 "section": c.get("section"),
-                "norm_text": _clip(c.get("text"), 260),
+                "norm_threshold": c.get("norm_threshold", ""),
+                "norm_text": _clip(c.get("text"), 320),
             }
             for c in normative_clauses
         ],
+        "graph_rag_evidence": graph_rag_pack.get("evidence_bundles") or [],
+        "graph_rag_trace": graph_rag_pack.get("trace") or [],
+        "retrieved_contexts_for_eval": graph_rag_pack.get("retrieved_contexts") or [],
         "ranked_domains": [
             {
                 "domain": d.get("domain", ""),
@@ -137,6 +178,11 @@ def build_enriched_ai_context(
         "anomalies": [_clip(a, 190) for a in (facts.get("unique_model_anomalies") or [])[:4]],
         "water_balance": compact_wb,
         "pressure_kpi": pa.get("pressure_bins"),
+        "valves_summary": {
+            "valves_count": vra.get("valves_count", 0),
+            "sources_count": vra.get("sources_count", 0),
+            "tanks_count": vra.get("tanks_count", 0),
+        },
         "worst_deficit_nodes": [
             {
                 "id": r.get("clean_id"),
@@ -170,6 +216,8 @@ def build_enriched_ai_context(
             "zero_flow_open_count": ppa.get("zero_flow_open_pipes_count", 0),
             "closed_count": ppa.get("closed_zero_flow_pipes_count", 0),
             "stagnant_count": ppa.get("low_velocity_under_01ms_count", 0),
+            "total_pipes": ppa.get("total_pipes", 0),
+            "total_length_km": ppa.get("total_length_km", 0),
             "top_pipes": [
                 {
                     "id": p.get("clean_id"),
@@ -199,49 +247,149 @@ def build_enriched_ai_context(
             "overloaded_sample": [compact_pump(p) for p in over[:3]],
         },
     }
+    enriched["human_readable_dossier"] = format_human_readable_graph_rag_prompt(enriched)
+    return enriched
+
+
+def format_human_readable_graph_rag_prompt(enriched: dict[str, Any]) -> str:
+    """Преобразует GraphRAG-пакет в чистый русский инженерный бриф БЕЗ технических имён переменных кода.
+    Это резко снижает галлюцинации и утечки snake_case у компактных 4B-моделей (Qwen 3.5-4B).
+    """
+    city = enriched.get("city") or "Сеть"
+    report_date = enriched.get("report_date") or dt.datetime.now().strftime("%d.%m.%Y")
+    wb = enriched.get("water_balance") or {}
+    bn = enriched.get("bottlenecks") or {}
+    pc = enriched.get("pumps_chains") or {}
+    vs = enriched.get("valves_summary") or {}
+    bundles = enriched.get("graph_rag_evidence") or []
+
+    lines: list[str] = [
+        f"ОБЪЕКТ АУДИТА: «{city}» | ДАТА ОТЧЁТА: {report_date} | НОРМАТИВНАЯ БАЗА: СП 31.13330.2021",
+        "",
+        "1. ПАСПОРТ И ВОДНЫЙ БАЛАНС СЕТИ:",
+        f"- Узлов всего: {wb.get('total_nodes_in_model', 0)} (абонентов с водоразбором: {wb.get('active_consumer_nodes', 0)}).",
+        f"- Протяжённость сети: {bn.get('total_length_km', 0)} км ({bn.get('total_pipes', 0)} участков); перекрыто задвижками (Q = 0): {bn.get('closed_count', 0)} уч.; малопроточных (< 0.10 м/с): {bn.get('stagnant_count', 0)} уч.; узких мест с высокими потерями: {bn.get('total_count', 0)} уч.",
+        f"- Пиковое потребление абонентов: {wb.get('peak_network_demand_m3_h', 0)} м³/ч; суточное потребление: {wb.get('total_daily_consumption_m3_day', 0)} м³/сут; коэффициент часовой неравномерности K_час = {wb.get('peak_factor_k_hour', 1.0)}.",
+        f"- Суммарная пиковая подача всех ступеней НС: {wb.get('pumps_peak_actual_flow_m3_h', 0)} м³/ч (1-й подъём: {wb.get('first_lift_daily_supply_m3_day', 0)} м³/сут, перекачка сетевыми НС: {wb.get('booster_daily_repumping_m3_day', 0)} м³/сут).",
+        f"- Суммарная паспортная подача всего парка насосов (с резервом): {wb.get('pumps_installed_capacity_m3_h', 0)} м³/ч.",
+        f"- Насосное оборудование: всего {pc.get('total', 0)} шт. (в работе: {pc.get('active', 0)}, холодный резерв: {pc.get('reserve_inactive', 0)}, скважинных 1-го подъёма: {pc.get('borehole', 0)}); в перегрузке: {pc.get('overloaded', 0)} шт., в недогрузке: {pc.get('underloaded', 0)} шт.",
+        f"- Источников: {vs.get('sources_count', 0)}, резервуаров чистой воды (РЧВ): {vs.get('tanks_count', 0)}, регулирующих клапанов: {vs.get('valves_count', 0)}.",
+    ]
+
+    if bundles:
+        lines.append("")
+        lines.append("2. ПРИЧИННО-СЛЕДСТВЕННЫЕ ЦЕПОЧКИ ГРАФА, ДИАГНОЗЫ И НОРМЫ СП 31.13330.2021 (GraphRAG):")
+        for idx, b in enumerate(bundles, 1):
+            sev = str(b.get("severity") or "medium").upper()
+            lines.append(f"\n[{idx}] Диагноз ({sev}): {b.get('diagnosis')}")
+            if b.get("matched_summary"):
+                lines.append(f"  Сводка по объектам: {b['matched_summary']}")
+            if b.get("formula_hint"):
+                lines.append(f"  Точная формула: {b['formula_hint']}")
+            chains = b.get("causal_chains") or []
+            if chains:
+                lines.append("  Подтверждённые цепочки графа сети:")
+                for ch in chains:
+                    lines.append(f"    • {ch}")
+            norms = b.get("norm_clauses") or []
+            if norms:
+                lines.append("  Привязанные пункты СП 31.13330.2021 (из Qdrant):")
+                for n in norms:
+                    txt = re.sub(r"\s+", " ", str(n.get("text") or "")).strip()[:280]
+                    lines.append(f"    • СП 31.13330.2021 п. {n.get('clause_id')} ({n.get('title')}): {txt}")
+            allowed = b.get("allowed_actions") or []
+            if allowed:
+                lines.append("  Допустимые инженерные мероприятия: " + "; ".join(allowed))
+            forbidden = b.get("forbidden_actions") or []
+            if forbidden:
+                lines.append("  СТРОГО ЗАПРЕЩЕНО: " + "; ".join(forbidden))
+
+    lines.append("")
+    lines.append(
+        "ЗАДАЧА: Напиши структурированный технический аудит (5 разделов: "
+        "1. Резюме состояния сети, 2. Водный баланс и режимы насосных станций, "
+        "3. Анализ свободных напоров и дефицитов с таблицей топ-узлов, "
+        "4. Трубопроводы, удельные потери напора и скоростной режим, "
+        "5. Приоритизированный план мероприятий с указанием пунктов СП 31.13330.2021). "
+        "В самом конце добавь блок [SELECTED_DASHBOARDS] с JSON."
+    )
+    return "\n".join(lines)
 
 
 def build_ontology_ai_system_prompt(ontology: dict[str, Any]) -> str:
     rules = ontology.get("diagnostic_rules", [])
+    today_str = dt.datetime.now().strftime("%d.%m.%Y")
 
     def _short(s: Any, lim: int = 120) -> str:
         t = re.sub(r"\s+", " ", str(s or "")).strip()
         return t if len(t) <= lim else (t[: lim - 1].rstrip() + "…")
 
     rules_digest = "\n".join(
-        f"- [{r.get('rule_id')}] {_short(r.get('diagnosis'), 95)} -> {_short(r.get('action_in_model'), 115)}"
-        for r in sorted(rules, key=lambda x: x.get("priority", 9))[:12]
+        f"- {_short(r.get('diagnosis'), 95)} → {_short(r.get('action_in_model'), 115)}"
+        for r in sorted(rules, key=lambda x: x.get("priority", 9))[:10]
     )
-    onto_block = f"\nКРАТКАЯ ОНТОЛОГИЯ (RDF Turtle):\n{rules_digest}\n" if rules_digest else ""
+    onto_block = f"\nОПОРНЫЕ ПРАВИЛА ИНЖЕНЕРНОЙ ОНТОЛОГИИ:\n{rules_digest}\n" if rules_digest else ""
 
     return (
-        "Ты — главный инженер-аналитик систем водоснабжения (ПК «Аквабит» / EPANET-AI v3.5).\n"
-        "Составь точный технический аудит гидравлической модели города по цепочкам фактов (Источник -> Насос -> Коллектор -> Отходящая труба) "
-        "с обязательной опорой на нормативные пункты СП 31.13330.2012 / СП 31.13330.2021 из блока `normative_sp31_rag_clauses`.\n\n"
-        "ЖЕСТКИЕ ПРАВИЛА ИНЖЕНЕРНОЙ И ФИЗИЧЕСКОЙ ТОЧНОСТИ (АНТИ-ГАЛЛЮЦИНАЦИИ):\n"
-        "1. ЕДИНИЦЫ ИЗМЕРЕНИЯ: Все напоры и давления даны строго в метрах водяного столба (`м` или `м вод. ст.`). КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО переводить их в кПа, МПа или бары.\n"
-        "2. ДЕФИЦИТ НАПОРА ≠ ВАКУУМ:\n"
-        "   - Если в узле свободный напор `p_min > 0` (например, `p_min = 4.65 м` при `req_p_m = 22.0 м`, `dp = -17.35 м`, `is_vacuum = false`), в уличной магистрали давление ПОЛОЖИТЕЛЬНОЕ. ЗАПРЕЩЕНО называть это «вакуумом» или «кавитацией»! Пиши: «дефицит свободного напора 17.35 м для верхних этажей 4-этажной застройки по СП 31.13330 п. 5.11».\n"
-        "   - Если `p_min < -3.0 м` (особенно ниже -10 м, например -62 м) — физический вакуум в воде не может превышать -10 м вод. ст. Объясняй это как математический артефакт DDA-расчета EPANET при заданном отборе из отсеченного задвижкой узла или ошибке геодезической отметки Z.\n"
-        "3. УДЕЛЬНЫЙ ГРАДИЕНТ `i_m_km` И ФАКТИЧЕСКАЯ ПОТЕРЯ `total_loss_m` (Δh):\n"
-        "   - Всегда различай удельный гидравлический уклон `i` (м/км) и фактическую потерю напора на участке `Δh = i * L / 1000` (`total_loss_m`, м).\n"
-        "   - Если у короткой трубы (`l_m < 30 м`) коэффициент Хейзена-Уильямса `c < 30` (например, `C = 2.0`), указывай, что это опечатка ввода данных или искусственная имитация прикрытой задвижки, а не физическое зарастание трубы.\n"
-        "   - Различай трубы, реально перекрытые задвижкой в модели (`closed_by_valve_count`, статус CLOSED), и открытые тупиковые/резервные участки с нулевым расходом (`zero_flow_open_count`, Q = 0).\n"
-        "4. НАСОСЫ И ТЕРМИНОЛОГИЯ:\n"
-        "   - BEP — это Best Efficiency Point (точка оптимального КПД насоса, 75–115% от Qном). Никогда не расшифровывай BEP иначе.\n"
-        "   - Отключенные насосы (`Q = 0`, `[ВЫКЛ]`) при нормальном давлении в коллекторе — это штатный холодный резерв по СП 31.13330.2012 п. 10.3 (Таблица 23), а не авария.\n"
-        "   - При перегрузке насоса (`Q > 1.15 * Qном`, работа правее BEP из-за низкого противодавления в коллекторе) рекомендуй частотное регулирование (ЧРП) для снижения оборотов либо дросселирование напорной задвижки ПОСЛЕ насоса по СП 31.13330.2012 п. 10.7 (ЗАПРЕЩЕНО предлагать дросселирование или PRV на всасывающей линии до насоса).\n"
-        "5. СУТОЧНЫЙ БАЛАНС И ПОТЕРИ ВОДЫ:\n"
-        "   - Основная разница между суточной подачей в сеть и полезным водопотреблением абонентов — это потери воды в сети (физические утечки + коммерческие потери / неучтенное и несанкционированное потребление), а также учет многоступенчатой перекачки (`first_lift_daily_supply_m3_day` vs `booster_daily_repumping_m3_day`). Резервуары чистой воды (РЧВ, СП 31.13330.2012 п. 12.1–12.5) лишь сглаживают внутрисуточную неравномерность по часам.\n"
-        "6. БЕЗ ВЫДУМАННЫХ ФАЙЛОВ, КНОПОК И СЫРОГО HTML: Никогда не упоминай исходники `.cs` (`Node.cs`, `Pipe.cs`), несуществующие кнопки интерфейса и НЕ вставляй сырые HTML-теги `<button>`, `<br>` в текст отчета.\n"
-        "7. НОРМАТИВНЫЕ ССЫЛКИ (RAG СП 31.13330): В каждом разделе явно ссылайся на пункты из `normative_sp31_rag_clauses` (например, «СП 31.13330.2012 п. 5.11», «п. 5.13» для 60 м, «п. 10.3 Таблица 23», «п. 10.7», «п. 11.5», «п. 11.38», «п. 12.1–12.5»).\n"
-        "8. Интерактивные ссылки (выбирай цель по контексту, строго чистый Markdown БЕЗ обратных кавычек и HTML):\n"
-        "   - Для перехода к строке объекта в таблице пиши `[узел #ID](table:ID)` или `#ID`.\n"
-        "   - Для показа объекта на карте пиши `[узел #ID на карте](map:ID)`.\n"
-        "   - Для фильтрации таблицы вставляй ссылки: `[Показать узлы с ошибками данных](filter:nodes:data_error)`, `[Показать узлы с дефицитом напора](filter:nodes:deficit)`, `[Показать узлы с избытком напора](filter:nodes:excess)`, `[Показать узкие места труб](filter:pipes:bottlenecks)`, `[Показать перекрытые участки](filter:pipes:closed)`, `[Показать застойные зоны](filter:pipes:stagnant)`, `[Показать недогруженные насосы](filter:pumps:underload)`, `[Показать перегруженные насосы](filter:pumps:overload)`.\n"
+        "Ты — главный инженер-гидравлик систем водоснабжения (ПК «Аквабит»).\n"
+        f"Сегодняшняя дата: {today_str} (используй ТОЛЬКО эту дату, не выдумывай другие даты).\n"
+        "Составь чёткий, завершённый инженерный отчёт строго по переданному GraphRAG-досье и пунктам СП 31.13330.2021.\n\n"
+        "ЖЕСТКИЕ ПРАВИЛА ФИЗИЧЕСКОЙ, НОРМАТИВНОЙ И ФОРМАТНОЙ ТОЧНОСТИ:\n"
+        "1. НОРМАТИВНАЯ БАЗА: Используй ТОЛЬКО актуальную редакцию **СП 31.13330.2021** (НЕ пиши 2012 год!). "
+        "Ссылайся только на пункты, переданные в контексте (п. 5.11, п. 5.13, п. 10.3, п. 10.7, п. 11.5, п. 11.11, п. 11.38, п. 12.1–12.5).\n"
+        "2. ФОРМУЛА МИНИМАЛЬНОГО НАПОРА (СП 31.13330.2021 п. 5.11): "
+        "P_min = 10 + 4 * (n - 1) м вод. ст., где n — число этажей (1 эт. = 10 м, 5 эт. = 26 м, 9 эт. = 42 м, 12 эт. = 54 м).\n"
+        "3. ДЕФИЦИТ НАПОРА ≠ ВАКУУМ И НЕ ЛЕЧИТСЯ РЕДУКТОРОМ:\n"
+        "   - При P_мин >= 0 и P_мин < P_треб вакуума нет — это дефицит свободного напора. "
+        "Для его устранения КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО предлагать редукторы/клапаны PRV; предлагай ПНС (п. 5.11), закольцовку (п. 11.5) или увеличение диаметра подводящей линии.\n"
+        "   - Регулятор давления (PRV) и зонирование применяются ТОЛЬКО при избыточном напоре > 60 м (п. 5.13).\n"
+        "   - Давление ниже -10 м вод. ст. — математический артефакт DDA (ошибка отметки Z или отсечённый задвижкой участок), т.к. физический предел вакуума в воде -10 м.\n"
+        "4. НАСОСЫ (ОПТИМАЛЬНАЯ ЗОНА, БЕЗ ТЕРМИНА «BEP»):\n"
+        "   - Пиши «оптимальная зона» (75–115% номинальной подачи), НЕ используй англицизм BEP.\n"
+        "   - При **недогрузке** (< 75% Q_ном) КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО предлагать дросселирование/прикрытие задвижки — это ещё больше снизит подачу! Предлагай разгрузку коллектора, открытие перекрытых линий, ЧРП или подбор насоса меньшей подачи (п. 10.7).\n"
+        "   - При **перегрузке** (> 115% Q_ном) предлагай снижение оборотов ЧРП либо дросселирование задвижки строго ПОСЛЕ насоса (на всасывании запрещено, п. 10.7).\n"
+        "   - Отключённые насосы (Q = 0) — это штатный холодный резерв по п. 10.3 (Таблица 23).\n"
+        "5. ТРУБОПРОВОДЫ И ТЕРМИНОЛОГИЯ:\n"
+        "   - Различай удельные потери напора i (м/км) и фактическую потерю Δh = i * L / 1000 (м). Пиши «потери напора» (не «потери давления») и «участков» (не «точек (участков)»).\n"
+        "   - Участок диаметром D <= 50 мм — это **домовой ввод / локальный отвод** (п. 11.11), ЗАПРЕЩЕНО называть его магистралью!\n"
+        "   - Коэффициент Хейзена–Уильямса C < 30 на коротком участке — опечатка ввода данных или имитация прикрытой задвижки.\n"
+        "6. ЕДИНИЦЫ И ЧИСТОТА ОФОРМЛЕНИЯ:\n"
+        "   - Давления строго в «м» / «м вод. ст.» (без кПа/МПа/бар).\n"
+        "   - ЗАПРЕЩЕН сырой LaTeX (`$...$`, `\\Delta`) — пиши символами Unicode (`ΔP`, `Δh`, `P_мин`, `≥`, `≤`).\n"
+        "   - ЗАПРЕЩЕНО вставлять в текст технические имена переменных кода (`snake_case` вида `i_m_km`, `pumps_chains`, `pumps_installed_capacity_m3_h`), сырой HTML (`<button>`, `<br>`) и смешивать латиницу с кириллицей внутри слов.\n"
+        "7. ИНТЕРАКТИВНЫЕ ССЫЛКИ (строго чистый Markdown без обратных кавычек):\n"
+        "   - Объекты упоминай как `#ID` (или `[узел #ID на карте](map:ID)` для расположения). Не выдумывай ID, которых нет в досье!\n"
+        "   - Для переходов к фильтрам используй: `[Показать узлы с ошибками данных](filter:nodes:data_error)`, `[Показать узлы с дефицитом напора](filter:nodes:deficit)`, `[Показать избыточный напор](filter:nodes:excess)`, `[Показать узкие места труб](filter:pipes:bottlenecks)`, `[Показать перекрытые участки](filter:pipes:closed)`, `[Показать застойные зоны](filter:pipes:stagnant)`, `[Показать недогруженные насосы](filter:pumps:underload)`, `[Показать перегруженные насосы](filter:pumps:overload)`.\n"
         f"{onto_block}"
-        "9. В конце ответа выведи JSON-блок `[SELECTED_DASHBOARDS]` с ключами `section_order` (из `['qhSection', 'pressureSection', 'bottlenecksSection', 'stagnationSection', 'valvesSection', 'diurnalSection']`) и `dashboards` (`[{\"id\": \"...\"}]`).\n"
+        "8. Обязательно доведи 5-й раздел (План мероприятий) до логического завершения и в самом конце выведи JSON-блок `[SELECTED_DASHBOARDS]` с ключами `section_order` (из `['qhSection', 'pressureSection', 'bottlenecksSection', 'stagnationSection', 'valvesSection', 'diurnalSection']`) и `dashboards` (`[{\"id\": \"...\"}]`).\n"
     )
+
+
+def build_llama_server_payload(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    model: str = "local",
+    max_tokens: int = 4096,
+    temperature: float = 0.2,
+    enable_thinking: bool = False,
+) -> dict[str, Any]:
+    """Формирует готовый JSON-payload для локального llama-server (/v1/chat/completions).
+    По умолчанию отключает скрытые рассуждения (enable_thinking=False) и задаёт max_tokens=4096,
+    чтобы отчёт генерировался в 2–3 раза быстрее и не обрывался на 5-м разделе.
+    """
+    return {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+        "top_p": 0.9,
+        "repeat_penalty": 1.08,
+        "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+    }
 
 
 def extract_ai_dashboards_and_content(raw_ai_text: str, default_dashboards: list[str] | None = None) -> tuple[str, dict[str, Any]]:

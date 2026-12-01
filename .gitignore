@@ -5,6 +5,7 @@
 training/models/
 /datasets/
 /checkpoints/
+/eval
 # Крупные веса и промежуточные файлы моделей
 *.safetensors
 *.gguf
@@ -14,6 +15,7 @@ training/models/
 *.onnx
 *.bin
 *.part
+*.db
 # Окружения и кэши
 .venv/
 venv/
